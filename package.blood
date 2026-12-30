@@ -1,0 +1,8 @@
+/// Pure Blood BSON 1.1 binary codec, zero-copy RawDocument/RawArray reader, IEEE 754-2008 BID128 Decimal128, and MongoDB Extended JSON v2.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "bson"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

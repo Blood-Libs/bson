@@ -1,0 +1,495 @@
+/// IEEE 754-2008 128-bit Binary Integer Decimal (BID128) implementation for BSON Decimal128 (`0x13`).
+/// Stores the exact 16-byte little-endian BSON wire representation for lossless round-tripping,
+/// with pure 64-bit arithmetic (`std.u64.mul_wide` / `div_rem_wide` / `carrying_add`) and zero external deps.
+namespace bson
+
+/// Exponent bias for IEEE 754-2008 decimal128 (`6176`).
+priv const DEC128_EXP_BIAS: i64 = 6176i64
+
+/// Minimum representable unbiased exponent (`-6176`).
+priv const DEC128_EXP_TINY: i64 = -6176i64
+
+/// Maximum representable unbiased exponent (`6111`).
+priv const DEC128_EXP_MAX: i64 = 6111i64
+
+/// Maximum number of decimal digits in a Decimal128 coefficient (`34`).
+priv const DEC128_MAX_DIGITS: u64 = 34u64
+
+/// High 64 bits of `10^34 - 1 = 9999999999999999999999999999999999` (`0x0001_ED09_BEAD_87C0`).
+priv const DEC128_MAX_COEFF_HI: u64 = 0x0001_ED09_BEAD_87C0u64
+
+/// Low 64 bits of `10^34 - 1` (`0x378D_8E63_FFFF_FFFF`).
+priv const DEC128_MAX_COEFF_LO: u64 = 0x378D_8E63_FFFF_FFFFu64
+
+/// `10^18`, used to split a 34-digit coefficient into two `u64` chunks via a single `div_rem_wide`.
+priv const DEC128_TEN_POW_18: u64 = 1000000000000000000u64
+
+/// Saturation bound when parsing arbitrarily long decimal exponents (far beyond valid `+-6176`).
+priv const DEC128_EXP_CLAMP: i64 = 1000000000000i64
+
+/// BSON 128-bit IEEE 754-2008 decimal floating point (BID128, stored little-endian as on the BSON wire).
+@derive(Copy, Eq, Hash)
+pub struct Decimal128 {
+    priv bytes: [u8; 16],
+}
+
+/// Construct a `Decimal128` directly from its 16 little-endian BSON wire bytes.
+@inline
+pub fn Decimal128.from_bytes(bytes: [u8; 16]) -> Decimal128 {
+    Decimal128 { bytes }
+}
+
+/// Construct a `Decimal128` from a 16-byte little-endian slice.
+pub fn Decimal128.from_slice(bytes: [u8]) -> Decimal128 fails { BsonError } {
+    if bytes.len() != 16u64 {
+        fail BsonError.InvalidLength { len: bytes.len().to_i32(), at: 0u64 }
+    }
+    let arr: [u8; 16] = [
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11],
+        bytes[12], bytes[13], bytes[14], bytes[15],
+    ]
+    Decimal128 { bytes: arr }
+}
+
+/// Return the 16 little-endian BSON wire bytes of `d`.
+@inline
+pub fn Decimal128.bytes(d: Decimal128) -> [u8; 16] {
+    d.bytes
+}
+
+/// Pack `(hi, lo)` into a 16-byte little-endian `Decimal128`.
+@inline
+priv fn dec128_from_words(hi: u64, lo: u64) -> Decimal128 {
+    let bytes: [u8; 16] = [
+        (lo & 0xFFu64).to_u8(),
+        ((lo >> 8u64) & 0xFFu64).to_u8(),
+        ((lo >> 16u64) & 0xFFu64).to_u8(),
+        ((lo >> 24u64) & 0xFFu64).to_u8(),
+        ((lo >> 32u64) & 0xFFu64).to_u8(),
+        ((lo >> 40u64) & 0xFFu64).to_u8(),
+        ((lo >> 48u64) & 0xFFu64).to_u8(),
+        ((lo >> 56u64) & 0xFFu64).to_u8(),
+        (hi & 0xFFu64).to_u8(),
+        ((hi >> 8u64) & 0xFFu64).to_u8(),
+        ((hi >> 16u64) & 0xFFu64).to_u8(),
+        ((hi >> 24u64) & 0xFFu64).to_u8(),
+        ((hi >> 32u64) & 0xFFu64).to_u8(),
+        ((hi >> 40u64) & 0xFFu64).to_u8(),
+        ((hi >> 48u64) & 0xFFu64).to_u8(),
+        ((hi >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    Decimal128 { bytes }
+}
+
+/// True iff `d` is any NaN (quiet or signaling, positive or negative).
+@inline
+pub fn Decimal128.is_nan(d: Decimal128) -> bool {
+    let hi: u64 = std.bytes.load_u64_le(d.bytes, 8u64)
+    ((hi >> 58u64) & 0x1Fu64) == 0x1Fu64
+}
+
+/// True iff `d` is `+Infinity` or `-Infinity`.
+@inline
+pub fn Decimal128.is_infinite(d: Decimal128) -> bool {
+    let hi: u64 = std.bytes.load_u64_le(d.bytes, 8u64)
+    ((hi >> 58u64) & 0x1Fu64) == 0x1Eu64
+}
+
+/// True iff `d` is finite (neither NaN nor Infinity).
+@inline
+pub fn Decimal128.is_finite(d: Decimal128) -> bool {
+    let hi: u64 = std.bytes.load_u64_le(d.bytes, 8u64)
+    ((hi >> 59u64) & 0x0Fu64) != 0x0Fu64
+}
+
+/// True iff the sign bit of `d` is set (negative).
+@inline
+pub fn Decimal128.is_negative(d: Decimal128) -> bool {
+    (d.bytes[15] & 0x80u8) != 0u8
+}
+
+/// Canonical quiet NaN (`0x7C00...`).
+pub fn Decimal128.nan() -> Decimal128 {
+    dec128_from_words(0x7C00_0000_0000_0000u64, 0u64)
+}
+
+/// Canonical positive Infinity (`0x7800...`).
+pub fn Decimal128.infinity() -> Decimal128 {
+    dec128_from_words(0x7800_0000_0000_0000u64, 0u64)
+}
+
+/// Canonical negative Infinity (`0xF800...`).
+pub fn Decimal128.neg_infinity() -> Decimal128 {
+    dec128_from_words(0xF800_0000_0000_0000u64, 0u64)
+}
+
+/// Canonical positive zero (`0`, exponent `0`).
+pub fn Decimal128.zero() -> Decimal128 {
+    dec128_from_words(0x3040_0000_0000_0000u64, 0u64)
+}
+
+/// True iff `(hi, lo) > (DEC128_MAX_COEFF_HI, DEC128_MAX_COEFF_LO)`.
+@inline
+priv fn coeff_exceeds_max(hi: u64, lo: u64) -> bool {
+    hi > DEC128_MAX_COEFF_HI || (hi == DEC128_MAX_COEFF_HI && lo > DEC128_MAX_COEFF_LO)
+}
+
+/// Format a valid 113-bit BID128 coefficient `(hi, lo) <= 10^34 - 1` into ASCII decimal digits in `dst`.
+priv fn format_coeff_digits(hi: u64, lo: u64) -> str {
+    if hi == 0u64 {
+        let s: str = ""
+        std.text.push_u64(mut s, lo)
+        return s
+    }
+    // Since hi <= 0x0001_ED09_BEAD_87C0 (~5.42e14) < 10^18, one div_rem_wide splits cleanly!
+    let (q, r): (u64, u64) = try {
+        std.u64.div_rem_wide(std.u64.Wide { hi, lo }, DEC128_TEN_POW_18)?
+    } catch {
+        std.DivByZero { .. } | std.Overflow { .. } => (0u64, 0u64),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(34u64)
+    if q > 0u64 {
+        out.push_u64(q)
+        // Format `r` as exactly 18 zero-padded decimal digits.
+        let r_buf: [u8; 18] = [48u8; 18]
+        let rem: u64 = r
+        let idx: u64 = 18u64
+        while idx > 0u64 {
+            idx -= 1u64
+            r_buf[idx] = (48u64 + (rem % 10u64)).to_u8()
+            rem = rem / 10u64
+        }
+        out.push_bytes(r_buf)
+    } else {
+        out.push_u64(r)
+    }
+    out.to_str() ?? "0"
+}
+
+/// Format `d` into its canonical MongoDB BSON Decimal128 string representation.
+pub fn Decimal128.to_string(d: Decimal128) -> str {
+    let lo: u64 = std.bytes.load_u64_le(d.bytes, 0u64)
+    let hi: u64 = std.bytes.load_u64_le(d.bytes, 8u64)
+    let sign: bool = (hi >> 63u64) != 0u64
+    let comb4: u64 = (hi >> 59u64) & 0x0Fu64
+
+    if comb4 == 0x0Fu64 {
+        // Special value: bit 58 = 1 -> NaN (no sign or 's' prefix per MongoDB spec); 0 -> Infinity.
+        if ((hi >> 58u64) & 1u64) == 1u64 {
+            return "NaN"
+        }
+        return if sign { "-Infinity" } else { "Infinity" }
+    }
+
+    // Finite BID128 value
+    let biased_exp: u64 = 0u64
+    let coeff_hi: u64 = 0u64
+    let coeff_lo: u64 = 0u64
+    if ((hi >> 61u64) & 0x03u64) == 0x03u64 {
+        // Combination form B: bits 60..47 are exponent, coefficient >= 2^113 > 10^34 - 1 -> non-canonical 0.
+        biased_exp = (hi >> 47u64) & 0x3FFFu64
+        coeff_hi = 0u64
+        coeff_lo = 0u64
+    } else {
+        // Combination form A: bits 62..49 are exponent, bits 48..0 + lo are 113-bit coefficient.
+        biased_exp = (hi >> 49u64) & 0x3FFFu64
+        coeff_hi = hi & 0x0001_FFFF_FFFF_FFFFu64
+        coeff_lo = lo
+        if coeff_exceeds_max(coeff_hi, coeff_lo) {
+            coeff_hi = 0u64
+            coeff_lo = 0u64
+        }
+    }
+
+    let exp_val: i64 = biased_exp.to_i64() - DEC128_EXP_BIAS
+    let coeff_str: str = format_coeff_digits(coeff_hi, coeff_lo)
+    let clen: u64 = coeff_str.len()
+    let adj_exp: i64 = exp_val + clen.to_i64() - 1i64
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    if sign {
+        out.push_byte('-')
+    }
+    if exp_val <= 0i64 && adj_exp >= -6i64 {
+        // Plain decimal notation
+        if exp_val == 0i64 {
+            out.push_str(coeff_str)
+        } else {
+            let dec_places: u64 = (0i64 - exp_val).to_u64()
+            if dec_places >= clen {
+                out.push_str("0.")
+                let zeros: u64 = dec_places - clen
+                for _ in 0u64..zeros {
+                    out.push_byte('0')
+                }
+                out.push_str(coeff_str)
+            } else {
+                let split: u64 = clen - dec_places
+                let cbytes: [u8] = coeff_str
+                out.push_bytes(cbytes[0..split])
+                out.push_byte('.')
+                out.push_bytes(cbytes[split..clen])
+            }
+        }
+    } else {
+        // Exponential notation
+        let cbytes: [u8] = coeff_str
+        out.push_byte(cbytes[0])
+        if clen > 1u64 {
+            out.push_byte('.')
+            out.push_bytes(cbytes[1..clen])
+        }
+        out.push_byte('E')
+        if adj_exp > 0i64 {
+            out.push_byte('+')
+        }
+        out.push_i64(adj_exp)
+    }
+    out.to_str() ?? "0"
+}
+
+/// ASCII case-insensitive equality against a lowercase literal slice.
+priv fn eq_ascii_lower(bytes: [u8], target: [u8]) -> bool {
+    if bytes.len() != target.len() {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lower != target[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Multiply 128-bit `(hi, lo)` by 10 and add decimal digit `d` (`0..=9`).
+@inline
+@overflow(wrap)
+priv fn mul10_add_u128(hi: u64, lo: u64, d: u64) -> (u64, u64) {
+    let w: std.u64.Wide = lo.mul_wide(10u64)
+    let (new_lo, c1): (u64, bool) = w.lo.carrying_add(d, false)
+    let (new_hi, _): (u64, bool) = (hi * 10u64).carrying_add(w.hi, c1)
+    (new_hi, new_lo)
+}
+
+/// Parse an ASCII decimal exponent `(+|-)?[0-9]+` into a clamped `i64` (rejecting syntax errors).
+priv fn parse_dec_exponent(bytes: [u8]) -> i64 fails { BsonError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail BsonError.InvalidDecimal128 { kind: .EmptyExponent }
+    }
+    let pos: u64 = 0u64
+    let neg: bool = false
+    if bytes[0] == '-' {
+        neg = true
+        pos = 1u64
+    } else if bytes[0] == '+' {
+        pos = 1u64
+    }
+    if pos >= n {
+        fail BsonError.InvalidDecimal128 { kind: .InvalidExponent }
+    }
+    let acc: i64 = 0i64
+    for i in pos..n {
+        let b: u8 = bytes[i]
+        if b < '0' || b > '9' {
+            fail BsonError.InvalidDecimal128 { kind: .InvalidExponent }
+        }
+        if acc < DEC128_EXP_CLAMP {
+            acc = acc * 10i64 + (b - '0').to_i64()
+            if acc > DEC128_EXP_CLAMP {
+                acc = DEC128_EXP_CLAMP
+            }
+        }
+    }
+    if neg { -acc } else { acc }
+}
+
+/// Parse a string into a BSON `Decimal128` following the MongoDB BSON Decimal128 specification.
+pub fn Decimal128.parse_str(s: str) -> Decimal128 fails { BsonError } {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail BsonError.InvalidDecimal128 { kind: .Unparseable }
+    }
+
+    let sign: bool = false
+    let pos: u64 = 0u64
+    if raw[0] == '-' {
+        sign = true
+        pos = 1u64
+    } else if raw[0] == '+' {
+        pos = 1u64
+    }
+    if pos >= n {
+        fail BsonError.InvalidDecimal128 { kind: .Unparseable }
+    }
+    let body: [u8] = raw[pos..n]
+    let sign_mask: u64 = if sign { 0x8000_0000_0000_0000u64 } else { 0u64 }
+
+    // Check special values: NaN, sNaN, Inf, Infinity (case-insensitive)
+    if eq_ascii_lower(body, b"nan") {
+        return dec128_from_words(sign_mask | 0x7C00_0000_0000_0000u64, 0u64)
+    }
+    if eq_ascii_lower(body, b"snan") {
+        return dec128_from_words(sign_mask | 0x7E00_0000_0000_0000u64, 0u64)
+    }
+    if eq_ascii_lower(body, b"inf") || eq_ascii_lower(body, b"infinity") {
+        return dec128_from_words(sign_mask | 0x7800_0000_0000_0000u64, 0u64)
+    }
+
+    // Locate optional exponent separator ('e' or 'E')
+    let blen: u64 = body.len()
+    let e_pos: u64 = blen
+    for i in 0u64..blen {
+        if body[i] == 'e' || body[i] == 'E' {
+            e_pos = i
+            break
+        }
+    }
+
+    let mant_slice: [u8] = body[0..e_pos]
+    let wide_exp: i64 = if e_pos < blen {
+        parse_dec_exponent(body[e_pos + 1u64..blen])?
+    } else {
+        0i64
+    }
+
+    // Validate mantissa: digits + at most one '.', and at least one digit.
+    let mlen: u64 = mant_slice.len()
+    if mlen == 0u64 {
+        fail BsonError.InvalidDecimal128 { kind: .Unparseable }
+    }
+    let dot_pos: u64 = mlen
+    let has_digit: bool = false
+    for i in 0u64..mlen {
+        let b: u8 = mant_slice[i]
+        if b == '.' {
+            if dot_pos != mlen {
+                fail BsonError.InvalidDecimal128 { kind: .Unparseable }
+            }
+            dot_pos = i
+        } else if b >= '0' && b <= '9' {
+            has_digit = true
+        } else {
+            fail BsonError.InvalidDecimal128 { kind: .Unparseable }
+        }
+    }
+    if !has_digit {
+        fail BsonError.InvalidDecimal128 { kind: .Unparseable }
+    }
+
+    // Collect digits without '.', tracking fractional digit count to adjust exponent.
+    let frac_digits: i64 = if dot_pos < mlen { (mlen - dot_pos - 1u64).to_i64() } else { 0i64 }
+    if wide_exp > -DEC128_EXP_CLAMP {
+        wide_exp = wide_exp - frac_digits
+        if wide_exp < -DEC128_EXP_CLAMP {
+            wide_exp = -DEC128_EXP_CLAMP
+        }
+    }
+
+    // Extract significant digits (strip leading zeros), keeping at most 34 significant digits
+    // and checking that any dropped trailing digits are strictly '0'.
+    let sig: [u8; 34] = [0u8; 34]
+    let sig_len: u64 = 0u64
+    let extra_zeros: u64 = 0u64
+    let seen_nonzero: bool = false
+    for i in 0u64..mlen {
+        let b: u8 = mant_slice[i]
+        if b == '.' {
+            continue
+        }
+        if !seen_nonzero {
+            if b == '0' {
+                continue
+            }
+            seen_nonzero = true
+        }
+        if sig_len < DEC128_MAX_DIGITS {
+            sig[sig_len] = b
+            sig_len += 1u64
+        } else {
+            if b != '0' {
+                fail BsonError.InvalidDecimal128 { kind: .InexactRounding }
+            }
+            extra_zeros += 1u64
+        }
+    }
+
+    // Adjust exponent for exact trailing zeros trimmed past 34 digits.
+    if extra_zeros > 0u64 {
+        let add_exp: i64 = extra_zeros.to_i64()
+        if wide_exp < DEC128_EXP_CLAMP {
+            wide_exp = wide_exp + add_exp
+            if wide_exp > DEC128_EXP_CLAMP {
+                wide_exp = DEC128_EXP_CLAMP
+            }
+        }
+    }
+
+    let is_zero: bool = !seen_nonzero
+
+    // Handle exponent underflow (< -6176): clamp zero, or exact-round trailing zeros for non-zero.
+    if wide_exp < DEC128_EXP_TINY {
+        if !is_zero {
+            let delta_i: i64 = DEC128_EXP_TINY - wide_exp
+            if delta_i > sig_len.to_i64() {
+                fail BsonError.InvalidDecimal128 { kind: .Underflow }
+            }
+            let delta: u64 = delta_i.to_u64()
+            let new_prec: u64 = sig_len - delta
+            if new_prec == 0u64 {
+                // First digit of sig is guaranteed non-zero, so trimming all digits is inexact.
+                fail BsonError.InvalidDecimal128 { kind: .InexactRounding }
+            }
+            for j in new_prec..sig_len {
+                if sig[j] != '0' {
+                    fail BsonError.InvalidDecimal128 { kind: .InexactRounding }
+                }
+            }
+            sig_len = new_prec
+        }
+        wide_exp = DEC128_EXP_TINY
+    }
+
+    // Handle exponent overflow (> 6111): clamp zero, or pad trailing zeros up to 34 digits for non-zero.
+    if wide_exp > DEC128_EXP_MAX {
+        if !is_zero {
+            let delta_i: i64 = wide_exp - DEC128_EXP_MAX
+            if delta_i > (DEC128_MAX_DIGITS - sig_len).to_i64() {
+                fail BsonError.InvalidDecimal128 { kind: .Overflow }
+            }
+            let delta: u64 = delta_i.to_u64()
+            for _ in 0u64..delta {
+                sig[sig_len] = '0'
+                sig_len += 1u64
+            }
+        }
+        wide_exp = DEC128_EXP_MAX
+    }
+
+    // Convert significant digits (<= 34) to 128-bit binary integer `(coeff_hi, coeff_lo)`.
+    let coeff_hi: u64 = 0u64
+    let coeff_lo: u64 = 0u64
+    if !is_zero {
+        for i in 0u64..sig_len {
+            let d: u64 = (sig[i] - '0').to_u64()
+            let (nhi, nlo) = mul10_add_u128(coeff_hi, coeff_lo, d)
+            coeff_hi = nhi
+            coeff_lo = nlo
+        }
+    }
+
+    let biased: u64 = (wide_exp + DEC128_EXP_BIAS).to_u64()
+    let hi: u64 = sign_mask | (biased << 49u64) | coeff_hi
+    dec128_from_words(hi, coeff_lo)
+}
+
+impl std.Show for Decimal128 {
+    fn show(v: Self, mut s: str) {
+        s.push(v.to_string())
+    }
+}

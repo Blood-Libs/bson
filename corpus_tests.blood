@@ -1,0 +1,464 @@
+/// BSON Corpus Specification conformance tests ported from `mongodb/bson-rust`
+/// (`src/tests/spec/json/bson-corpus/*.json`).
+/// Covers all 21 BSON 1.1 element types, degenerate BSON/ExtJSON normalization,
+/// Canonical & Relaxed Extended JSON v2, RawDocument zero-copy parity, decodeErrors, and parseErrors.
+namespace bson
+
+/// Normalize any valid JSON string into compact canonical RFC 8259 form for whitespace-agnostic comparison.
+priv fn norm_json(s: str) -> str fails { std.json.Bad } {
+    std.json.Value.parse(s)?.encode()
+}
+
+/// Assert a full BSON Corpus valid case:
+/// 1. `decode(cB)` succeeds and `encode(decode(cB)) == cB`
+/// 2. `RawDocument.from_bytes_validated(cB)` succeeds and `to_document() == decode(cB)`
+/// 3. `to_canonical_extjson(decode(cB)) == norm(cEJ)`
+/// 4. If `rEJ` provided: `to_relaxed_extjson(decode(cB)) == norm(rEJ)` and round-trips `rEJ`
+/// 5. `document_from_extjson(cEJ)` round-trips to `cEJ` and (unless `lossy`) encodes back to `cB`
+priv fn check_corpus_valid(
+    hex_bson: str,
+    cej: str,
+    rej: Option<str>,
+    lossy: bool,
+) fails { BsonError, std.Malformed, std.json.Bad } {
+    let raw_bytes: Vec<u8> = std.enc.hex_decode_vec(hex_bson)?
+    let slice: [u8] = raw_bytes.view_of()
+
+    // BSON binary decode -> encode round-trip
+    let doc: Document = decode(slice)?
+    let reencoded: Vec<u8> = encode(doc)?
+    assert std.bytes.eq(reencoded.view_of(), slice)
+
+    // RawDocument zero-copy validation & materialization parity
+    let raw_doc: RawDocument = RawDocument.from_bytes_validated(slice, DecodeOptions.default())?
+    let from_raw: Document = raw_doc.to_document()?
+    assert from_raw == doc
+    let reencoded_raw: Vec<u8> = encode(from_raw)?
+    assert std.bytes.eq(reencoded_raw.view_of(), slice)
+
+    // Canonical Extended JSON from decoded BSON
+    let got_cej: str = doc.to_canonical_extjson()
+    let want_cej: str = norm_json(cej)?
+    assert got_cej == want_cej
+
+    // Parse Canonical Extended JSON back to Document
+    let doc_from_cej: Document = document_from_extjson(cej)?
+    assert doc_from_cej.to_canonical_extjson() == want_cej
+    if !lossy {
+        let bson_from_cej: Vec<u8> = encode(doc_from_cej)?
+        assert std.bytes.eq(bson_from_cej.view_of(), slice)
+        assert doc_from_cej == doc
+    }
+
+    // Relaxed Extended JSON checks (when present)
+    if rej is .Some(r_str) {
+        let want_rej: str = norm_json(r_str)?
+        assert doc.to_relaxed_extjson() == want_rej
+        let doc_from_rej: Document = document_from_extjson(r_str)?
+        assert doc_from_rej.to_relaxed_extjson() == want_rej
+    }
+}
+
+/// Assert a degenerate BSON vector decodes and re-encodes to `canonical_hex`.
+priv fn check_degenerate_bson(degen_hex: str, canonical_hex: str) fails { BsonError, std.Malformed } {
+    let db: Vec<u8> = std.enc.hex_decode_vec(degen_hex)?
+    let cb: Vec<u8> = std.enc.hex_decode_vec(canonical_hex)?
+    let doc: Document = decode(db.view_of())?
+    let reencoded: Vec<u8> = encode(doc)?
+    assert std.bytes.eq(reencoded.view_of(), cb.view_of())
+    let raw: RawDocument = RawDocument.from_bytes_validated(db.view_of(), DecodeOptions.default())?
+    let from_raw: Document = raw.to_document()?
+    assert std.bytes.eq(encode(from_raw)?.view_of(), cb.view_of())
+}
+
+/// Assert a degenerate Extended JSON vector parses to the same canonical BSON & ExtJSON.
+priv fn check_degenerate_extjson(dej: str, cej: str, canonical_hex: str, lossy: bool) fails { BsonError, std.Malformed, std.json.Bad } {
+    let doc: Document = document_from_extjson(dej)?
+    assert doc.to_canonical_extjson() == norm_json(cej)?
+    if !lossy {
+        let cb: Vec<u8> = std.enc.hex_decode_vec(canonical_hex)?
+        assert std.bytes.eq(encode(doc)?.view_of(), cb.view_of())
+    }
+}
+
+/// Assert a malformed BSON hex vector fails BOTH `decode` and `RawDocument.from_bytes_validated`.
+priv fn check_decode_error(bad_hex: str) fails { std.Malformed } {
+    let bytes: Vec<u8> = std.enc.hex_decode_vec(bad_hex)?
+    let r_doc: Result<Document, BsonError> = try decode(bytes.view_of())
+    assert r_doc.is_err()
+    let r_raw: Result<RawDocument, BsonError> = try RawDocument.from_bytes_validated(bytes.view_of(), DecodeOptions.default())
+    assert r_raw.is_err()
+}
+
+/// Assert an invalid Extended JSON string fails `document_from_extjson` (or fails encoding to BSON).
+priv fn check_parse_error(bad_json: str) {
+    let r: Result<Document, BsonError> = try document_from_extjson(bad_json)
+    assert r.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Corpus: Double (0x01)
+// ---------------------------------------------------------------------------
+
+test "corpus: double valid and decodeErrors" {
+    check_corpus_valid("10000000016400000000000000F03F00", "{\"d\":{\"$$numberDouble\":\"1.0\"}}", .Some("{\"d\":1.0}"), false)?
+    check_corpus_valid("10000000016400000000000000F0BF00", "{\"d\":{\"$$numberDouble\":\"-1.0\"}}", .Some("{\"d\":-1.0}"), false)?
+    check_corpus_valid("10000000016400000000008000F03F00", "{\"d\":{\"$$numberDouble\":\"1.0001220703125\"}}", .Some("{\"d\":1.0001220703125}"), false)?
+    check_corpus_valid("10000000016400000000008000F0BF00", "{\"d\":{\"$$numberDouble\":\"-1.0001220703125\"}}", .Some("{\"d\":-1.0001220703125}"), false)?
+    check_corpus_valid("100000000164002a1bf5f41022b14300", "{\"d\":{\"$$numberDouble\":\"1.2345678921232E+18\"}}", .Some("{\"d\":1.2345678921232E+18}"), false)?
+    check_corpus_valid("100000000164002a1bf5f41022b1c300", "{\"d\":{\"$$numberDouble\":\"-1.2345678921232E+18\"}}", .Some("{\"d\":-1.2345678921232E+18}"), false)?
+    check_corpus_valid("10000000016400000000000000000000", "{\"d\":{\"$$numberDouble\":\"0.0\"}}", .Some("{\"d\":0.0}"), false)?
+    check_corpus_valid("10000000016400000000000000008000", "{\"d\":{\"$$numberDouble\":\"-0.0\"}}", .Some("{\"d\":-0.0}"), false)?
+    check_corpus_valid("10000000016400000000000000F87F00", "{\"d\":{\"$$numberDouble\":\"NaN\"}}", .Some("{\"d\":{\"$$numberDouble\":\"NaN\"}}"), true)?
+    check_corpus_valid("10000000016400120000000000F87F00", "{\"d\":{\"$$numberDouble\":\"NaN\"}}", .Some("{\"d\":{\"$$numberDouble\":\"NaN\"}}"), true)?
+    check_corpus_valid("10000000016400000000000000F07F00", "{\"d\":{\"$$numberDouble\":\"Infinity\"}}", .Some("{\"d\":{\"$$numberDouble\":\"Infinity\"}}"), false)?
+    check_corpus_valid("10000000016400000000000000F0FF00", "{\"d\":{\"$$numberDouble\":\"-Infinity\"}}", .Some("{\"d\":{\"$$numberDouble\":\"-Infinity\"}}"), false)?
+
+    // double truncated
+    check_decode_error("0B0000000164000000F03F00")?
+}
+
+// ---------------------------------------------------------------------------
+// Corpus: String (0x02), Code (0x0D), Symbol (0x0E)
+// ---------------------------------------------------------------------------
+
+test "corpus: string valid and decodeErrors" {
+    check_corpus_valid("0D000000026100010000000000", "{\"a\":\"\"}", .None, false)?
+    check_corpus_valid("0E00000002610002000000620000", "{\"a\":\"b\"}", .None, false)?
+    check_corpus_valid("190000000261000D0000006162616261626162616261620000", "{\"a\":\"abababababab\"}", .None, false)?
+    check_corpus_valid("190000000261000D000000C3A9C3A9C3A9C3A9C3A9C3A90000", "{\"a\":\"\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\"}", .None, false)?
+    check_corpus_valid("190000000261000D000000E29886E29886E29886E298860000", "{\"a\":\"\\u2606\\u2606\\u2606\\u2606\"}", .None, false)?
+    check_corpus_valid("190000000261000D0000006162006261620062616261620000", "{\"a\":\"ab\\u0000bab\\u0000babab\"}", .None, false)?
+    check_corpus_valid(
+        "320000000261002600000061625C220102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F61620000",
+        "{\"a\":\"ab\\\\\\\"\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001fab\"}",
+        .None,
+        false,
+    )?
+
+    check_decode_error("0C0000000261000000000000")?
+    check_decode_error("0C000000026100FFFFFFFF00")?
+    check_decode_error("10000000026100050000006200620000")?
+    check_decode_error("120000000200FFFFFF00666F6F6261720000")?
+    check_decode_error("1000000002610004000000616263FF00")?
+    check_decode_error("0E00000002610001000000000000")?
+    check_decode_error("0E00000002610002000000E90000")?
+}
+
+test "corpus: javascript code and symbol valid and decodeErrors" {
+    // Code (0x0D)
+    check_corpus_valid("0D0000000D6100010000000000", "{\"a\":{\"$$code\":\"\"}}", .None, false)?
+    check_corpus_valid("0E0000000D610002000000620000", "{\"a\":{\"$$code\":\"b\"}}", .None, false)?
+    check_corpus_valid("190000000D61000D000000C3A9C3A9C3A9C3A9C3A9C3A90000", "{\"a\":{\"$$code\":\"\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\\u00e9\"}}", .None, false)?
+    check_corpus_valid("190000000D61000D0000006162006261620062616261620000", "{\"a\":{\"$$code\":\"ab\\u0000bab\\u0000babab\"}}", .None, false)?
+    check_decode_error("0C0000000D61000000000000")?
+    check_decode_error("0C0000000D6100FFFFFFFF00")?
+    check_decode_error("100000000D6100050000006200620000")?
+    check_decode_error("100000000D610004000000616263FF00")?
+    check_decode_error("0E0000000D610002000000E90000")?
+
+    // Symbol (0x0E)
+    check_corpus_valid("0D0000000E6100010000000000", "{\"a\":{\"$$symbol\":\"\"}}", .None, false)?
+    check_corpus_valid("0E0000000E610002000000620000", "{\"a\":{\"$$symbol\":\"b\"}}", .None, false)?
+    check_corpus_valid("190000000E61000D000000C3A9C3A9C3A9C3A9C3A9C3A90000", "{\"a\":{\"$$symbol\":\"éééééé\"}}", .None, false)?
+    check_corpus_valid("190000000E61000D0000006162006261620062616261620000", "{\"a\":{\"$$symbol\":\"ab\\u0000bab\\u0000babab\"}}", .None, false)?
+    check_decode_error("0C0000000E61000000000000")?
+    check_decode_error("0C0000000E6100FFFFFFFF00")?
+    check_decode_error("100000000E6100050000006200620000")?
+    check_decode_error("120000000E00FFFFFF00666F6F6261720000")?
+    check_decode_error("100000000E610004000000616263FF00")?
+    check_decode_error("0E0000000E610001000000000000")?
+    check_decode_error("0E0000000E610002000000E90000")?
+}
+
+// ---------------------------------------------------------------------------
+// Corpus: Document (0x03), Array (0x04), DBRef
+// ---------------------------------------------------------------------------
+
+test "corpus: subdocument, dbref, and array valid, degenerate, and decodeErrors" {
+    // Subdocuments
+    check_corpus_valid("0D000000037800050000000000", "{\"x\":{}}", .None, false)?
+    check_corpus_valid("150000000378000D00000002000200000062000000", "{\"x\":{\"\":\"b\"}}", .None, false)?
+    check_corpus_valid("160000000378000E0000000261000200000062000000", "{\"x\":{\"a\":\"b\"}}", .None, false)?
+    check_corpus_valid("170000000378000F000000022461000200000062000000", "{\"x\":{\"$$a\":\"b\"}}", .None, false)?
+    check_corpus_valid("160000000378000E0000000224000200000061000000", "{\"x\":{\"$$\":\"a\"}}", .None, false)?
+    check_corpus_valid("180000000378001000000002612E62000200000063000000", "{\"x\":{\"a.b\":\"c\"}}", .None, false)?
+    check_corpus_valid("160000000378000E000000022E000200000061000000", "{\"x\":{\".\":\"a\"}}", .None, false)?
+    check_decode_error("1800000003666F6F000F0000001062617200FFFFFF7F0000")?
+    check_decode_error("1500000003666F6F000A0000000862617200010000")?
+    check_decode_error("1C00000003666F6F001200000002626172000500000062617A000000")?
+    check_decode_error("150000000378000D00000010610000010000000000")?
+
+    // DBRef sub-documents
+    check_corpus_valid("37000000036462726566002b0000000224726566000b000000636f6c6c656374696f6e00072469640058921b3e6e32ab156a22b59e0000", "{\"dbref\":{\"$$ref\":\"collection\",\"$$id\":{\"$$oid\":\"58921b3e6e32ab156a22b59e\"}}}", .None, false)?
+    check_corpus_valid("4300000003646272656600370000000224726566000b000000636f6c6c656374696f6e00072469640058921b3e6e32ab156a22b59e0224646200030000006462000000", "{\"dbref\":{\"$$ref\":\"collection\",\"$$id\":{\"$$oid\":\"58921b3e6e32ab156a22b59e\"},\"$$db\":\"db\"}}", .None, false)?
+    check_corpus_valid("3e0000000224726566000c0000006e6f742d612d646272656600072469640058921b3e6e32ab156a22b59e022462616e616e6100050000007065656c0000", "{\"$$ref\":\"not-a-dbref\",\"$$id\":{\"$$oid\":\"58921b3e6e32ab156a22b59e\"},\"$$banana\":\"peel\"}", .None, false)?
+
+    // Arrays (0x04)
+    check_corpus_valid("0D000000046100050000000000", "{\"a\":[]}", .None, false)?
+    check_corpus_valid("140000000461000C0000001030000A0000000000", "{\"a\":[{\"$$numberInt\":\"10\"}]}", .Some("{\"a\":[10]}"), false)?
+    check_degenerate_bson("130000000461000B00000010000A0000000000", "140000000461000C0000001030000A0000000000")?
+    check_degenerate_bson("150000000461000D000000106162000A0000000000", "140000000461000C0000001030000A0000000000")?
+    check_degenerate_bson("1b000000046100130000001030000a000000103000140000000000", "1b000000046100130000001030000a000000103100140000000000")?
+    check_decode_error("140000000461000D0000001030000A0000000000")?
+    check_decode_error("140000000461000B0000001030000A0000000000")?
+    check_decode_error("1A00000004666F6F00100000000230000500000062617A000000")?
+}
+
+// ---------------------------------------------------------------------------
+// Corpus: Binary (0x05) including BinaryOld (0x02), UUID (0x04), Vector (0x09)
+// ---------------------------------------------------------------------------
+
+test "corpus: binary subtypes, $uuid, vector, decodeErrors, and parseErrors" {
+    check_corpus_valid("0D000000057800000000000000", "{\"x\":{\"$$binary\":{\"base64\":\"\",\"subType\":\"00\"}}}", .None, false)?
+    check_degenerate_extjson("{\"x\":{\"$$binary\":{\"subType\":\"00\",\"base64\":\"\"}}}", "{\"x\":{\"$$binary\":{\"base64\":\"\",\"subType\":\"00\"}}}", "0D000000057800000000000000", false)?
+    check_corpus_valid("0F0000000578000200000000FFFF00", "{\"x\":{\"$$binary\":{\"base64\":\"//8=\",\"subType\":\"00\"}}}", .None, false)?
+    check_corpus_valid("0F0000000578000200000001FFFF00", "{\"x\":{\"$$binary\":{\"base64\":\"//8=\",\"subType\":\"01\"}}}", .None, false)?
+    // BinaryOld (0x02): inner 4-byte length prefix
+    check_corpus_valid("13000000057800060000000202000000FFFF00", "{\"x\":{\"$$binary\":{\"base64\":\"//8=\",\"subType\":\"02\"}}}", .None, false)?
+    check_corpus_valid("1D000000057800100000000373FFD26444B34C6990E8E7D1DFC035D400", "{\"x\":{\"$$binary\":{\"base64\":\"c//SZESzTGmQ6OfR38A11A==\",\"subType\":\"03\"}}}", .None, false)?
+    check_corpus_valid("1D000000057800100000000473FFD26444B34C6990E8E7D1DFC035D400", "{\"x\":{\"$$binary\":{\"base64\":\"c//SZESzTGmQ6OfR38A11A==\",\"subType\":\"04\"}}}", .None, false)?
+    // $uuid degenerate ExtJSON -> subtype 0x04
+    check_degenerate_extjson("{\"x\":{\"$$uuid\":\"73ffd264-44b3-4c69-90e8-e7d1dfc035d4\"}}", "{\"x\":{\"$$binary\":{\"base64\":\"c//SZESzTGmQ6OfR38A11A==\",\"subType\":\"04\"}}}", "1D000000057800100000000473FFD26444B34C6990E8E7D1DFC035D400", false)?
+    check_corpus_valid("1D000000057800100000000573FFD26444B34C6990E8E7D1DFC035D400", "{\"x\":{\"$$binary\":{\"base64\":\"c//SZESzTGmQ6OfR38A11A==\",\"subType\":\"05\"}}}", .None, false)?
+    check_corpus_valid("1D000000057800100000000773FFD26444B34C6990E8E7D1DFC035D400", "{\"x\":{\"$$binary\":{\"base64\":\"c//SZESzTGmQ6OfR38A11A==\",\"subType\":\"07\"}}}", .None, false)?
+    check_corpus_valid("1D000000057800100000000873FFD26444B34C6990E8E7D1DFC035D400", "{\"x\":{\"$$binary\":{\"base64\":\"c//SZESzTGmQ6OfR38A11A==\",\"subType\":\"08\"}}}", .None, false)?
+    check_corpus_valid("0F0000000578000200000080FFFF00", "{\"x\":{\"$$binary\":{\"base64\":\"//8=\",\"subType\":\"80\"}}}", .None, false)?
+    // $type query operator (regular document, must not conflict with legacy $binary)
+    check_corpus_valid("1F000000037800170000000224747970650007000000737472696E67000000", "{\"x\":{\"$$type\":\"string\"}}", .None, false)?
+    check_corpus_valid("180000000378001000000010247479706500020000000000", "{\"x\":{\"$$type\":{\"$$numberInt\":\"2\"}}}", .None, false)?
+    // Vector subtype 0x09
+    check_corpus_valid("170000000578000A0000000927000000FE420000E04000", "{\"x\":{\"$$binary\":{\"base64\":\"JwAAAP5CAADgQA==\",\"subType\":\"09\"}}}", .None, false)?
+    check_corpus_valid("11000000057800040000000903007F0700", "{\"x\":{\"$$binary\":{\"base64\":\"AwB/Bw==\",\"subType\":\"09\"}}}", .None, false)?
+    check_corpus_valid("11000000057800040000000910007F0700", "{\"x\":{\"$$binary\":{\"base64\":\"EAB/Bw==\",\"subType\":\"09\"}}}", .None, false)?
+    check_corpus_valid("0F0000000578000200000009270000", "{\"x\":{\"$$binary\":{\"base64\":\"JwA=\",\"subType\":\"09\"}}}", .None, false)?
+
+    // Single-digit hex subType in ExtJSON ("3" -> "03")
+    check_degenerate_extjson("{\"x\":{\"$$binary\":{\"base64\":\"c//SZESzTGmQ6OfR38A11A==\",\"subType\":\"3\"}}}", "{\"x\":{\"$$binary\":{\"base64\":\"c//SZESzTGmQ6OfR38A11A==\",\"subType\":\"03\"}}}", "1D000000057800100000000373FFD26444B34C6990E8E7D1DFC035D400", false)?
+
+    // Binary decodeErrors
+    check_decode_error("1D000000057800FF0000000573FFD26444B34C6990E8E7D1DFC035D400")?
+    check_decode_error("0D000000057800FFFFFFFF0000")?
+    check_decode_error("13000000057800060000000203000000FFFF00")?
+    check_decode_error("13000000057800060000000201000000FFFF00")?
+    check_decode_error("130000000578000600000002FFFFFFFFFFFF00")?
+
+    // $uuid parseErrors
+    check_parse_error("{\"x\":{\"$$uuid\":{\"data\":\"73ffd264-44b3-4c69-90e8-e7d1dfc035d4\"}}}")
+    check_parse_error("{\"x\":{\"$$uuid\":\"73ffd264-44b3-90e8-e7d1dfc035d4\"}}")
+    check_parse_error("{\"x\":{\"$$uuid\":\"73ffd264-44b3-4c69-90e8-e7d1dfc035d4-789e4\"}}")
+    check_parse_error("{\"x\":{\"$$uuid\":\"73ff-d26444b-34c6-990e8e-7d1dfc035d4\"}}")
+    check_parse_error("{\"x\":{\"$$uuid\":\"----d264-44b3-4--9-90e8-e7d1dfc0----\"}}")
+}
+
+// ---------------------------------------------------------------------------
+// Corpus: Undefined, ObjectId, Boolean, DateTime, Null, MinKey, MaxKey
+// ---------------------------------------------------------------------------
+
+test "corpus: scalar, special, datetime, and objectid vectors" {
+    // Undefined (0x06)
+    check_corpus_valid("0800000006610000", "{\"a\":{\"$$undefined\":true}}", .None, false)?
+
+    // ObjectId (0x07)
+    check_corpus_valid("1400000007610000000000000000000000000000", "{\"a\":{\"$$oid\":\"000000000000000000000000\"}}", .None, false)?
+    check_corpus_valid("14000000076100FFFFFFFFFFFFFFFFFFFFFFFF00", "{\"a\":{\"$$oid\":\"ffffffffffffffffffffffff\"}}", .None, false)?
+    check_corpus_valid("1400000007610056E1FC72E0C917E9C471416100", "{\"a\":{\"$$oid\":\"56e1fc72e0c917e9c4714161\"}}", .None, false)?
+    check_decode_error("1200000007610056E1FC72E0C917E9C471")?
+
+    // Boolean (0x08)
+    check_corpus_valid("090000000862000100", "{\"b\":true}", .Some("{\"b\":true}"), false)?
+    check_corpus_valid("090000000862000000", "{\"b\":false}", .Some("{\"b\":false}"), false)?
+    check_decode_error("090000000862000200")?
+    check_decode_error("09000000086200FF00")?
+
+    // DateTime (0x09): epoch, positive ms, negative, Y10K, leading zero ms
+    check_corpus_valid("10000000096100000000000000000000", "{\"a\":{\"$$date\":{\"$$numberLong\":\"0\"}}}", .Some("{\"a\":{\"$$date\":\"1970-01-01T00:00:00Z\"}}"), false)?
+    check_corpus_valid("10000000096100C5D8D6CC3B01000000", "{\"a\":{\"$$date\":{\"$$numberLong\":\"1356351330501\"}}}", .Some("{\"a\":{\"$$date\":\"2012-12-24T12:15:30.501Z\"}}"), false)?
+    check_corpus_valid("10000000096100C33CE7B9BDFFFFFF00", "{\"a\":{\"$$date\":{\"$$numberLong\":\"-284643869501\"}}}", .Some("{\"a\":{\"$$date\":{\"$$numberLong\":\"-284643869501\"}}}"), false)?
+    check_corpus_valid("1000000009610000DC1FD277E6000000", "{\"a\":{\"$$date\":{\"$$numberLong\":\"253402300800000\"}}}", .Some("{\"a\":{\"$$date\":{\"$$numberLong\":\"253402300800000\"}}}"), false)?
+    check_corpus_valid("10000000096100D1D6D6CC3B01000000", "{\"a\":{\"$$date\":{\"$$numberLong\":\"1356351330001\"}}}", .Some("{\"a\":{\"$$date\":\"2012-12-24T12:15:30.001Z\"}}"), false)?
+    check_decode_error("0C0000000961001234567800")?
+
+    // Null (0x0A), MinKey (0xFF), MaxKey (0x7F)
+    check_corpus_valid("080000000A610000", "{\"a\":null}", .Some("{\"a\":null}"), false)?
+    check_corpus_valid("08000000FF610000", "{\"a\":{\"$$minKey\":1}}", .Some("{\"a\":{\"$$minKey\":1}}"), false)?
+    check_corpus_valid("080000007F610000", "{\"a\":{\"$$maxKey\":1}}", .Some("{\"a\":{\"$$maxKey\":1}}"), false)?
+}
+
+// ---------------------------------------------------------------------------
+// Corpus: Regex (0x0B), DbPointer (0x0C), CodeWithScope (0x0F), Int32 (0x10),
+//         Timestamp (0x11), Int64 (0x12)
+// ---------------------------------------------------------------------------
+
+test "corpus: regex, dbpointer, code_w_scope, int32, int64, and timestamp" {
+    // Regex (0x0B)
+    check_corpus_valid("0A0000000B6100000000", "{\"a\":{\"$$regularExpression\":{\"pattern\":\"\",\"options\":\"\"}}}", .None, false)?
+    check_corpus_valid("0D0000000B6100616263000000", "{\"a\":{\"$$regularExpression\":{\"pattern\":\"abc\",\"options\":\"\"}}}", .None, false)?
+    check_corpus_valid("0F0000000B610061626300696D0000", "{\"a\":{\"$$regularExpression\":{\"pattern\":\"abc\",\"options\":\"im\"}}}", .None, false)?
+    check_degenerate_extjson("{\"a\":{\"$$regularExpression\":{\"options\":\"im\",\"pattern\":\"abc\"}}}", "{\"a\":{\"$$regularExpression\":{\"pattern\":\"abc\",\"options\":\"im\"}}}", "0F0000000B610061626300696D0000", false)?
+    check_corpus_valid("110000000B610061622F636400696D0000", "{\"a\":{\"$$regularExpression\":{\"pattern\":\"ab/cd\",\"options\":\"im\"}}}", .None, false)?
+    check_degenerate_bson("100000000B6100616263006D69780000", "100000000B610061626300696D780000")?
+    check_degenerate_extjson("{\"a\":{\"$$regularExpression\":{\"pattern\":\"abc\",\"options\":\"mix\"}}}", "{\"a\":{\"$$regularExpression\":{\"pattern\":\"abc\",\"options\":\"imx\"}}}", "100000000B610061626300696D780000", false)?
+    check_corpus_valid("100000000B610061625C226162000000", "{\"a\":{\"$$regularExpression\":{\"pattern\":\"ab\\\\\\\"ab\",\"options\":\"\"}}}", .None, false)?
+    check_corpus_valid("180000000B247265676578007061747465726E0069780000", "{\"$$regex\":{\"$$regularExpression\":{\"pattern\":\"pattern\",\"options\":\"ix\"}}}", .None, false)?
+    check_corpus_valid("270000000B247265676578007061747465726E000002246F7074696F6E73000300000069780000", "{\"$$regex\":{\"$$regularExpression\":{\"pattern\":\"pattern\",\"options\":\"\"}},\"$$options\":\"ix\"}", .None, false)?
+    check_decode_error("0F0000000B610061006300696D0000")?
+    check_decode_error("100000000B61006162630069006D0000")?
+
+    // DbPointer (0x0C)
+    check_corpus_valid("1A0000000C610002000000620056E1FC72E0C917E9C471416100", "{\"a\":{\"$$dbPointer\":{\"$$ref\":\"b\",\"$$id\":{\"$$oid\":\"56e1fc72e0c917e9c4714161\"}}}}", .None, false)?
+    check_degenerate_extjson("{\"a\":{\"$$dbPointer\":{\"$$id\":{\"$$oid\":\"56e1fc72e0c917e9c4714161\"},\"$$ref\":\"b\"}}}", "{\"a\":{\"$$dbPointer\":{\"$$ref\":\"b\",\"$$id\":{\"$$oid\":\"56e1fc72e0c917e9c4714161\"}}}}", "1A0000000C610002000000620056E1FC72E0C917E9C471416100", false)?
+    check_corpus_valid("1B0000000C610003000000C3A90056E1FC72E0C917E9C471416100", "{\"a\":{\"$$dbPointer\":{\"$$ref\":\"é\",\"$$id\":{\"$$oid\":\"56e1fc72e0c917e9c4714161\"}}}}", .None, false)?
+    check_decode_error("1A0000000C6100FFFFFFFF620056E1FC72E0C917E9C471416100")?
+    check_decode_error("1A0000000C610000000000620056E1FC72E0C917E9C471416100")?
+    check_decode_error("1A0000000C610002000000626256E1FC72E0C917E9C471416100")?
+    check_decode_error("160000000C61000300000061620056E1FC72E0C91700")?
+    check_decode_error("1A0000000C61000300000061620056E1FC72E0C917E9C4716100")?
+    check_decode_error("1A0000000C610002000000E90056E1FC72E0C917E9C471416100")?
+
+    // CodeWithScope (0x0F)
+    check_corpus_valid("160000000F61000E0000000100000000050000000000", "{\"a\":{\"$$code\":\"\",\"$$scope\":{}}}", .None, false)?
+    check_corpus_valid("1A0000000F610012000000050000006162636400050000000000", "{\"a\":{\"$$code\":\"abcd\",\"$$scope\":{}}}", .None, false)?
+    check_corpus_valid("1D0000000F61001500000001000000000C000000107800010000000000", "{\"a\":{\"$$code\":\"\",\"$$scope\":{\"x\":{\"$$numberInt\":\"1\"}}}}", .Some("{\"a\":{\"$$code\":\"\",\"$$scope\":{\"x\":1}}}"), false)?
+    check_corpus_valid("210000000F6100190000000500000061626364000C000000107800010000000000", "{\"a\":{\"$$code\":\"abcd\",\"$$scope\":{\"x\":{\"$$numberInt\":\"1\"}}}}", .None, false)?
+    check_corpus_valid("1A0000000F61001200000005000000C3A9006400050000000000", "{\"a\":{\"$$code\":\"\\u00e9\\u0000d\",\"$$scope\":{}}}", .None, false)?
+    check_decode_error("280000000F6100000000000500000061626364001300000010780001000000107900010000000000")?
+    check_decode_error("280000000F6100FFFFFFFF0500000061626364001300000010780001000000107900010000000000")?
+    check_decode_error("160000000F61000D0000000100000000050000000000")?
+    check_decode_error("280000000F61001F0000000500000061626364001300000010780001000000107900010000000000")?
+    check_decode_error("280000000F6100210000000500000061626364001300000010780001000000107900010000000000")?
+    check_decode_error("280000000F6100FF0000000500000061626364001300000010780001000000107900010000000000")?
+    check_decode_error("280000000F6100200000000400000061626364001300000010780001000000107900010000000000")?
+    check_decode_error("280000000F6100200000000600000061626364001300000010780001000000107900010000000000")?
+    check_decode_error("280000000F610020000000FFFFFFFF61626364001300000010780001000000107900010000000000")?
+    check_decode_error("280000000F610020000000FF00000061626364001300000010780001000000107900010000000000")?
+    check_decode_error("1C0000000F001500000001000000000C000000020000000000000000")?
+
+    // Int32 (0x10)
+    check_corpus_valid("0C0000001069000000008000", "{\"i\":{\"$$numberInt\":\"-2147483648\"}}", .Some("{\"i\":-2147483648}"), false)?
+    check_corpus_valid("0C000000106900FFFFFF7F00", "{\"i\":{\"$$numberInt\":\"2147483647\"}}", .Some("{\"i\":2147483647}"), false)?
+    check_corpus_valid("0C000000106900FFFFFFFF00", "{\"i\":{\"$$numberInt\":\"-1\"}}", .Some("{\"i\":-1}"), false)?
+    check_corpus_valid("0C0000001069000000000000", "{\"i\":{\"$$numberInt\":\"0\"}}", .Some("{\"i\":0}"), false)?
+    check_corpus_valid("0C0000001069000100000000", "{\"i\":{\"$$numberInt\":\"1\"}}", .Some("{\"i\":1}"), false)?
+    check_decode_error("090000001061000500")?
+
+    // Timestamp (0x11)
+    check_corpus_valid("100000001161002A00000015CD5B0700", "{\"a\":{\"$$timestamp\":{\"t\":123456789,\"i\":42}}}", .None, false)?
+    check_degenerate_extjson("{\"a\":{\"$$timestamp\":{\"i\":42,\"t\":123456789}}}", "{\"a\":{\"$$timestamp\":{\"t\":123456789,\"i\":42}}}", "100000001161002A00000015CD5B0700", false)?
+    check_corpus_valid("10000000116100FFFFFFFFFFFFFFFF00", "{\"a\":{\"$$timestamp\":{\"t\":4294967295,\"i\":4294967295}}}", .None, false)?
+    check_corpus_valid("1000000011610000286BEE00286BEE00", "{\"a\":{\"$$timestamp\":{\"t\":4000000000,\"i\":4000000000}}}", .None, false)?
+    check_decode_error("0f0000001161002A00000015CD5B00")?
+
+    // Int64 (0x12)
+    check_corpus_valid("10000000126100000000000000008000", "{\"a\":{\"$$numberLong\":\"-9223372036854775808\"}}", .Some("{\"a\":-9223372036854775808}"), false)?
+    check_corpus_valid("10000000126100FFFFFFFFFFFFFF7F00", "{\"a\":{\"$$numberLong\":\"9223372036854775807\"}}", .Some("{\"a\":9223372036854775807}"), false)?
+    check_corpus_valid("10000000126100FFFFFFFFFFFFFFFF00", "{\"a\":{\"$$numberLong\":\"-1\"}}", .Some("{\"a\":-1}"), false)?
+    check_corpus_valid("10000000126100000000000000000000", "{\"a\":{\"$$numberLong\":\"0\"}}", .Some("{\"a\":0}"), false)?
+    check_corpus_valid("10000000126100010000000000000000", "{\"a\":{\"$$numberLong\":\"1\"}}", .Some("{\"a\":1}"), false)?
+    check_decode_error("0C0000001261001234567800")?
+}
+
+// ---------------------------------------------------------------------------
+// Corpus: Top-level validity, multi-type, and all top.json decodeErrors & parseErrors
+// ---------------------------------------------------------------------------
+
+test "corpus: top-level validity, multi-type, and multi-type-deprecated" {
+    // Top-level valid
+    check_corpus_valid("0F00000010246B6579002A00000000", "{\"$$key\":{\"$$numberInt\":\"42\"}}", .None, false)?
+    check_corpus_valid("0E00000002240002000000610000", "{\"$$\":\"a\"}", .None, false)?
+    check_corpus_valid("1000000002612E620002000000630000", "{\"a.b\":\"c\"}", .None, false)?
+    check_corpus_valid("0E000000022E0002000000610000", "{\".\":\"a\"}", .None, false)?
+
+    // All BSON types (multi-type.json)
+    check_corpus_valid(
+        "F4010000075F69640057E193D7A9CC81B4027498B502537472696E670007000000737472696E670010496E743332002A00000012496E743634002A0000000000000001446F75626C6500000000000000F0BF0542696E617279001000000003A34C38F7C3ABEDC8A37814A992AB8DB60542696E61727955736572446566696E656400050000008001020304050D436F6465000E00000066756E6374696F6E2829207B7D000F436F64655769746853636F7065001B0000000E00000066756E6374696F6E2829207B7D00050000000003537562646F63756D656E74001200000002666F6F0004000000626172000004417272617900280000001030000100000010310002000000103200030000001033000400000010340005000000001154696D657374616D7000010000002A0000000B5265676578007061747465726E0000094461746574696D6545706F6368000000000000000000094461746574696D65506F73697469766500FFFFFF7F00000000094461746574696D654E656761746976650000000080FFFFFFFF085472756500010846616C73650000034442526566003D0000000224726566000B000000636F6C6C656374696F6E00072469640057FD71E96E32AB4225B723FB02246462000900000064617461626173650000FF4D696E6B6579007F4D61786B6579000A4E756C6C0000",
+        "{\"_id\":{\"$$oid\":\"57e193d7a9cc81b4027498b5\"},\"String\":\"string\",\"Int32\":{\"$$numberInt\":\"42\"},\"Int64\":{\"$$numberLong\":\"42\"},\"Double\":{\"$$numberDouble\":\"-1.0\"},\"Binary\":{\"$$binary\":{\"base64\":\"o0w498Or7cijeBSpkquNtg==\",\"subType\":\"03\"}},\"BinaryUserDefined\":{\"$$binary\":{\"base64\":\"AQIDBAU=\",\"subType\":\"80\"}},\"Code\":{\"$$code\":\"function() {}\"},\"CodeWithScope\":{\"$$code\":\"function() {}\",\"$$scope\":{}},\"Subdocument\":{\"foo\":\"bar\"},\"Array\":[{\"$$numberInt\":\"1\"},{\"$$numberInt\":\"2\"},{\"$$numberInt\":\"3\"},{\"$$numberInt\":\"4\"},{\"$$numberInt\":\"5\"}],\"Timestamp\":{\"$$timestamp\":{\"t\":42,\"i\":1}},\"Regex\":{\"$$regularExpression\":{\"pattern\":\"pattern\",\"options\":\"\"}},\"DatetimeEpoch\":{\"$$date\":{\"$$numberLong\":\"0\"}},\"DatetimePositive\":{\"$$date\":{\"$$numberLong\":\"2147483647\"}},\"DatetimeNegative\":{\"$$date\":{\"$$numberLong\":\"-2147483648\"}},\"True\":true,\"False\":false,\"DBRef\":{\"$$ref\":\"collection\",\"$$id\":{\"$$oid\":\"57fd71e96e32ab4225b723fb\"},\"$$db\":\"database\"},\"Minkey\":{\"$$minKey\":1},\"Maxkey\":{\"$$maxKey\":1},\"Null\":null}",
+        .None,
+        false,
+    )?
+
+    // All BSON types including deprecated Symbol, DBPointer, Undefined (multi-type-deprecated.json)
+    check_corpus_valid(
+        "38020000075F69640057E193D7A9CC81B4027498B50E53796D626F6C000700000073796D626F6C0002537472696E670007000000737472696E670010496E743332002A00000012496E743634002A0000000000000001446F75626C6500000000000000F0BF0542696E617279001000000003A34C38F7C3ABEDC8A37814A992AB8DB60542696E61727955736572446566696E656400050000008001020304050D436F6465000E00000066756E6374696F6E2829207B7D000F436F64655769746853636F7065001B0000000E00000066756E6374696F6E2829207B7D00050000000003537562646F63756D656E74001200000002666F6F0004000000626172000004417272617900280000001030000100000010310002000000103200030000001033000400000010340005000000001154696D657374616D7000010000002A0000000B5265676578007061747465726E0000094461746574696D6545706F6368000000000000000000094461746574696D65506F73697469766500FFFFFF7F00000000094461746574696D654E656761746976650000000080FFFFFFFF085472756500010846616C736500000C4442506F696E746572000B000000636F6C6C656374696F6E0057E193D7A9CC81B4027498B1034442526566003D0000000224726566000B000000636F6C6C656374696F6E00072469640057FD71E96E32AB4225B723FB02246462000900000064617461626173650000FF4D696E6B6579007F4D61786B6579000A4E756C6C0006556E646566696E65640000",
+        "{\"_id\":{\"$$oid\":\"57e193d7a9cc81b4027498b5\"},\"Symbol\":{\"$$symbol\":\"symbol\"},\"String\":\"string\",\"Int32\":{\"$$numberInt\":\"42\"},\"Int64\":{\"$$numberLong\":\"42\"},\"Double\":{\"$$numberDouble\":\"-1.0\"},\"Binary\":{\"$$binary\":{\"base64\":\"o0w498Or7cijeBSpkquNtg==\",\"subType\":\"03\"}},\"BinaryUserDefined\":{\"$$binary\":{\"base64\":\"AQIDBAU=\",\"subType\":\"80\"}},\"Code\":{\"$$code\":\"function() {}\"},\"CodeWithScope\":{\"$$code\":\"function() {}\",\"$$scope\":{}},\"Subdocument\":{\"foo\":\"bar\"},\"Array\":[{\"$$numberInt\":\"1\"},{\"$$numberInt\":\"2\"},{\"$$numberInt\":\"3\"},{\"$$numberInt\":\"4\"},{\"$$numberInt\":\"5\"}],\"Timestamp\":{\"$$timestamp\":{\"t\":42,\"i\":1}},\"Regex\":{\"$$regularExpression\":{\"pattern\":\"pattern\",\"options\":\"\"}},\"DatetimeEpoch\":{\"$$date\":{\"$$numberLong\":\"0\"}},\"DatetimePositive\":{\"$$date\":{\"$$numberLong\":\"2147483647\"}},\"DatetimeNegative\":{\"$$date\":{\"$$numberLong\":\"-2147483648\"}},\"True\":true,\"False\":false,\"DBPointer\":{\"$$dbPointer\":{\"$$ref\":\"collection\",\"$$id\":{\"$$oid\":\"57e193d7a9cc81b4027498b1\"}}},\"DBRef\":{\"$$ref\":\"collection\",\"$$id\":{\"$$oid\":\"57fd71e96e32ab4225b723fb\"},\"$$db\":\"database\"},\"Minkey\":{\"$$minKey\":1},\"Maxkey\":{\"$$maxKey\":1},\"Null\":null,\"Undefined\":{\"$$undefined\":true}}",
+        .None,
+        false,
+    )?
+}
+
+test "corpus: top.json decodeErrors (all 15 cases)" {
+    check_decode_error("0100000000")?
+    check_decode_error("0400000000")?
+    check_decode_error("05000000")?
+    check_decode_error("0500000001")?
+    check_decode_error("05000000FF")?
+    check_decode_error("0500000070")?
+    check_decode_error("00000000000000000000")?
+    check_decode_error("1200000002666F6F0004000000626172")?
+    check_decode_error("1200000002666F6F00040000006261720000DEADBEEF")?
+    check_decode_error("1300000002666F6F00040000006261720000")?
+    check_decode_error("1100000002666F6F00040000006261720000")?
+    check_decode_error("07000000000000")?
+    check_decode_error("07000000800000")?
+    check_decode_error("1200000002666F")?
+    check_decode_error("0D000000107800000100000000")?
+}
+
+test "corpus: top.json parseErrors (all 44 Extended JSON error cases)" {
+    // Bad $regularExpression
+    check_parse_error("{\"a\":{\"$$regularExpression\":{\"pattern\":\"abc\",\"options\":\"\",\"unrelated\":true}}}")
+    check_parse_error("{\"a\":{\"$$regularExpression\":{\"pattern\":\"abc\"}}}")
+    check_parse_error("{\"x\":{\"$$regularExpression\":{\"pattern\":42,\"options\":\"\"}}}")
+    check_parse_error("{\"x\":{\"$$regularExpression\":{\"pattern\":\"a\",\"options\":0}}}")
+    check_parse_error("{\"a\":{\"$$regularExpression\":{\"options\":\"ix\"}}}")
+    // Bad $oid
+    check_parse_error("{\"a\":{\"$$oid\":42}}")
+    check_parse_error("{\"a\":{\"$$oid\":\"56e1fc72e0c917e9c4714161\",\"unrelated\":true}}")
+    // Bad $numberInt / $numberLong / $numberDouble / $numberDecimal
+    check_parse_error("{\"a\":{\"$$numberInt\":42}}")
+    check_parse_error("{\"a\":{\"$$numberInt\":\"42\",\"unrelated\":true}}")
+    check_parse_error("{\"a\":{\"$$numberLong\":42}}")
+    check_parse_error("{\"a\":{\"$$numberLong\":\"42\",\"unrelated\":true}}")
+    check_parse_error("{\"a\":{\"$$numberDouble\":42}}")
+    check_parse_error("{\"a\":{\"$$numberDouble\":\".1\",\"unrelated\":true}}")
+    check_parse_error("{\"a\":{\"$$numberDecimal\":42}}")
+    check_parse_error("{\"a\":{\"$$numberDecimal\":\".1\",\"unrelated\":true}}")
+    // Bad $binary
+    check_parse_error("{\"x\":{\"$$binary\":{\"base64\":0,\"subType\":\"00\"}}}")
+    check_parse_error("{\"x\":{\"$$binary\":{\"base64\":\"\",\"subType\":0}}}")
+    check_parse_error("{\"x\":{\"$$binary\":{\"base64\":\"//8=\"}}}")
+    check_parse_error("{\"x\":{\"$$binary\":{\"subType\":\"00\"}}}")
+    check_parse_error("{\"x\":{\"$$binary\":{\"base64\":\"//8=\",\"subType\":0,\"unrelated\":true}}}")
+    // Bad $code / $scope
+    check_parse_error("{\"a\":{\"$$code\":42}}")
+    check_parse_error("{\"a\":{\"$$code\":42,\"$$scope\":{}}}")
+    check_parse_error("{\"a\":{\"$$code\":\"\",\"unrelated\":true}}")
+    check_parse_error("{\"x\":{\"$$code\":\"\",\"$$scope\":42}}")
+    check_parse_error("{\"x\":{\"$$scope\":{}}}")
+    // Bad $timestamp
+    check_parse_error("{\"a\":{\"$$timestamp\":42}}")
+    check_parse_error("{\"a\":{\"$$timestamp\":{\"t\":\"123456789\",\"i\":42}}}")
+    check_parse_error("{\"a\":{\"$$timestamp\":{\"t\":123456789,\"i\":\"42\"}}}")
+    check_parse_error("{\"a\":{\"$$timestamp\":{\"t\":\"123456789\",\"i\":\"42\"},\"unrelated\":true}}")
+    check_parse_error("{\"a\":{\"$$timestamp\":{\"t\":\"123456789\",\"i\":\"42\",\"unrelated\":true}}}")
+    check_parse_error("{\"a\":{\"$$timestamp\":{\"i\":\"42\"}}}")
+    check_parse_error("{\"a\":{\"$$timestamp\":{\"t\":\"123456789\"}}}")
+    // Bad $date
+    check_parse_error("{\"a\":{\"$$date\":42}}")
+    check_parse_error("{\"a\":{\"$$date\":{\"$$numberLong\":\"1356351330501\"},\"unrelated\":true}}")
+    // Bad $minKey / $maxKey / $undefined
+    check_parse_error("{\"a\":{\"$$minKey\":true}}")
+    check_parse_error("{\"a\":{\"$$minKey\":0}}")
+    check_parse_error("{\"a\":{\"$$minKey\":1,\"unrelated\":true}}")
+    check_parse_error("{\"a\":{\"$$maxKey\":true}}")
+    check_parse_error("{\"a\":{\"$$maxKey\":0}}")
+    check_parse_error("{\"a\":{\"$$maxKey\":1,\"unrelated\":true}}")
+    check_parse_error("{\"a\":{\"$$undefined\":false}}")
+    // Bad $dbPointer
+    check_parse_error("{\"a\":{\"$$dbPointer\":{\"a\":{\"$$numberInt\":\"1\"},\"$$id\":{\"$$oid\":\"56e1fc72e0c917e9c4714161\"},\"c\":{\"$$numberInt\":\"2\"},\"$$ref\":\"b\"}}}")
+    // Embedded NUL in keys & regexes
+    check_parse_error("{\"a\\u0000\":1}")
+    check_parse_error("{\"a\":{\"b\\u0000\":1}}")
+    check_parse_error("{\"a\":{\"$$regularExpression\":{\"pattern\":\"b\\u0000\",\"options\":\"i\"}}}")
+    check_parse_error("{\"a\":{\"$$regularExpression\":{\"pattern\":\"b\",\"options\":\"i\\u0000\"}}}")
+}

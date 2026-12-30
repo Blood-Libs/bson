@@ -1,0 +1,126 @@
+/// Error types and configuration options for BSON binary encoding/decoding, Decimal128,
+/// ObjectId, DateTime, RawDocument, and Extended JSON v2 operations.
+namespace bson
+
+/// Specific reason a Decimal128 string could not be parsed into an exact BID128 value.
+@derive(Copy, Eq, Show)
+pub enum DecimalErrorKind {
+    /// Input does not follow decimal floating-point syntax.
+    Unparseable,
+    /// Exponent marker (`e` or `E`) has no following digits.
+    EmptyExponent,
+    /// Exponent contains invalid syntax or overflows exponent parsing.
+    InvalidExponent,
+    /// Value exceeds the representable Decimal128 range or 34-digit significand limit.
+    Overflow,
+    /// Exponent underflows representable limits.
+    Underflow,
+    /// Truncating digits to 34 digits or subnormal precision would discard non-zero digits.
+    InexactRounding,
+}
+
+/// Errors returned by BSON binary encoding/decoding, raw access, type parsing, and Extended JSON.
+@derive(Eq, Show)
+pub enum BsonError {
+    /// Declared document size is below the 5-byte minimum or disagrees with available bytes.
+    InvalidDocumentSize { pub size: i32, pub available: u64 },
+    /// Document size exceeds the configured `max_doc_size` limit or `i32.MAX`.
+    DocumentTooLarge { pub size: u64, pub max_size: u64 },
+    /// Input ended before the expected bytes of an element or header could be read.
+    UnexpectedEof { pub at: u64 },
+    /// Expected a trailing `0x00` terminator (document EOO, CString, or BSON string).
+    MissingNullTerminator { pub at: u64 },
+    /// A CString (document key, regex pattern, or regex options) contained an embedded `0x00` byte.
+    EmbeddedNull { pub at: u64 },
+    /// Unrecognized BSON element type tag byte.
+    InvalidElementType { pub tag: u8, pub at: u64 },
+    /// BSON boolean byte was neither `0x00` nor `0x01`.
+    InvalidBoolean { pub byte: u8, pub at: u64 },
+    /// Bytes declared as UTF-8 were not valid UTF-8.
+    InvalidUtf8 { pub at: u64 },
+    /// Negative, zero, or inconsistent length prefix in a string, binary, BinaryOld, or code-with-scope element.
+    InvalidLength { pub len: i32, pub at: u64 },
+    /// Non-canonical array key encountered while `strict_array_keys` was enabled.
+    InvalidArrayKey { pub expected: u64, pub at: u64 },
+    /// Extra bytes followed a complete top-level BSON document.
+    TrailingBytes { pub expected: u64, pub actual: u64 },
+    /// Container nesting exceeded `max_depth`.
+    MaxDepthExceeded { pub max_depth: u64 },
+    /// ObjectId string or slice did not have the required length (24 hex chars / 12 bytes).
+    InvalidObjectIdLength { pub len: u64 },
+    /// Invalid ASCII hexadecimal character at byte offset `at`.
+    InvalidHex { pub at: u64 },
+    /// Failed to parse or represent a Decimal128 value.
+    InvalidDecimal128 { pub kind: DecimalErrorKind },
+    /// Invalid RFC 3339 / ISO-8601 datetime string or out-of-range calendar value.
+    InvalidDateTime { pub at: u64 },
+    /// Invalid standard Base64 payload in Extended JSON `$binary`.
+    InvalidBase64 { pub at: u64 },
+    /// Invalid RFC 4122 UUID string in Extended JSON `$uuid`.
+    InvalidUuid { pub at: u64 },
+    /// Malformed or disallowed Extended JSON v2 structure.
+    InvalidExtJson { pub message: str },
+    /// Underlying RFC 8259 JSON syntax error while parsing Extended JSON.
+    JsonSyntax { pub at: u64, pub expected: str },
+    /// Value did not have the requested BSON element type.
+    TypeMismatch { pub expected: ElementType, pub found: ElementType },
+}
+
+/// Format a `BsonError` as a human-readable diagnostic string.
+pub fn BsonError.format(e: BsonError) -> str {
+    match e {
+        .InvalidDocumentSize { size, available } => "invalid BSON document size ${size} (available ${available} bytes)",
+        .DocumentTooLarge { size, max_size } => "BSON document size ${size} exceeds limit ${max_size}",
+        .UnexpectedEof { at } => "unexpected end of BSON input at byte ${at}",
+        .MissingNullTerminator { at } => "missing NUL terminator at byte ${at}",
+        .EmbeddedNull { at } => "embedded NUL byte in CString at byte ${at}",
+        .InvalidElementType { tag, at } => "invalid BSON element type tag ${tag} at byte ${at}",
+        .InvalidBoolean { byte, at } => "invalid BSON boolean value ${byte} at byte ${at} (expected 0 or 1)",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte ${at}",
+        .InvalidLength { len, at } => "invalid BSON length ${len} at byte ${at}",
+        .InvalidArrayKey { expected, at } => "invalid BSON array key at byte ${at} (expected index ${expected})",
+        .TrailingBytes { expected, actual } => "trailing bytes after BSON document (declared ${expected}, input ${actual})",
+        .MaxDepthExceeded { max_depth } => "BSON nesting depth exceeded maximum ${max_depth}",
+        .InvalidObjectIdLength { len } => "invalid ObjectId length ${len} (expected 12 bytes / 24 hex chars)",
+        .InvalidHex { at } => "invalid hexadecimal character at byte ${at}",
+        .InvalidDecimal128 { kind } => "invalid Decimal128 value (${kind})",
+        .InvalidDateTime { at } => "invalid RFC 3339 / ISO-8601 DateTime at byte ${at}",
+        .InvalidBase64 { at } => "invalid Base64 encoding at byte ${at}",
+        .InvalidUuid { at } => "invalid RFC 4122 UUID at byte ${at}",
+        .InvalidExtJson { message } => "invalid Extended JSON: ${message}",
+        .JsonSyntax { at, expected } => "JSON syntax error at byte ${at}: expected ${expected}",
+        .TypeMismatch { expected, found } => "BSON type mismatch: expected ${expected}, found ${found}",
+    }
+}
+
+/// Configurable limits for BSON binary decoding and raw validation.
+@derive(Copy, Eq, Show)
+pub struct DecodeOptions {
+    /// Maximum permitted BSON document byte length (default: 16 MiB, MongoDB wire limit).
+    pub max_doc_size: u64 = 16777216,
+    /// Maximum permitted nesting depth for documents, arrays, and code scopes (default: 128).
+    pub max_depth: u64 = 128,
+    /// When `true`, reject BSON arrays whose keys are not strictly `"0"`, `"1"`, `"2"`, ...
+    /// Default `false` matches the BSON Corpus specification (accepts degenerate array keys and
+    /// canonicalizes them on re-encode).
+    pub strict_array_keys: bool = false,
+}
+
+/// Default BSON decoding options (`max_doc_size = 16 MiB`, `max_depth = 128`, `strict_array_keys = false`).
+pub fn DecodeOptions.default() -> DecodeOptions {
+    DecodeOptions {}
+}
+
+/// Configurable limits for BSON binary encoding.
+@derive(Copy, Eq, Show)
+pub struct EncodeOptions {
+    /// Maximum permitted BSON document byte length (default: 16 MiB).
+    pub max_doc_size: u64 = 16777216,
+    /// Maximum permitted nesting depth for documents, arrays, and code scopes (default: 128).
+    pub max_depth: u64 = 128,
+}
+
+/// Default BSON encoding options (`max_doc_size = 16 MiB`, `max_depth = 128`).
+pub fn EncodeOptions.default() -> EncodeOptions {
+    EncodeOptions {}
+}

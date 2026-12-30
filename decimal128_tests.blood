@@ -1,0 +1,257 @@
+/// IEEE 754-2008 BID128 Decimal128 tests ported from the BSON Corpus Specification
+/// (`decimal128-1.json` through `decimal128-7.json`).
+namespace bson
+
+/// Verify a canonical Decimal128 BSON hex document decodes to `want_str`, formats identically,
+/// and (when not lossy) re-parses from `want_str` into the exact same 16 BID128 bytes.
+priv fn check_dec_valid(bson_hex: str, want_str: str, lossy: bool) fails { BsonError, std.Malformed } {
+    let raw: Vec<u8> = std.enc.hex_decode_vec(bson_hex)?
+    let doc: Document = decode(raw.view_of())?
+    let dec: Decimal128 = doc.get_decimal128("d") ?? Decimal128.zero()
+    assert dec.to_string() == want_str
+    assert doc.to_canonical_extjson() == "{\"d\":{\"$$numberDecimal\":\"${want_str}\"}}"
+    assert std.bytes.eq(encode(doc)?.view_of(), raw.view_of())
+
+    let parsed: Decimal128 = Decimal128.parse_str(want_str)?
+    assert parsed.to_string() == want_str
+    if !lossy {
+        assert parsed == dec
+        let d2: Document = Document.new()
+        d2.insert("d", .Decimal128(parsed))
+        assert std.bytes.eq(encode(d2)?.view_of(), raw.view_of())
+    }
+}
+
+/// Verify a degenerate Decimal128 input string parses into the exact canonical BSON bytes & canonical string.
+priv fn check_dec_degen(input_str: str, canonical_str: str, bson_hex: str, lossy: bool) fails { BsonError, std.Malformed } {
+    let parsed: Decimal128 = Decimal128.parse_str(input_str)?
+    assert parsed.to_string() == canonical_str
+    if !lossy {
+        let raw: Vec<u8> = std.enc.hex_decode_vec(bson_hex)?
+        let d: Document = Document.new()
+        d.insert("d", .Decimal128(parsed))
+        assert std.bytes.eq(encode(d)?.view_of(), raw.view_of())
+    }
+}
+
+/// Assert `s` is rejected by `Decimal128.parse_str`.
+priv fn check_dec_err(s: str) {
+    let r: Result<Decimal128, BsonError> = try Decimal128.parse_str(s)
+    assert r.is_err()
+}
+
+test "decimal128: specials, NaNs, infinities, and invalid non-canonical coefficients" {
+    // Canonical NaN, -NaN, SNaN, -SNaN, NaN with payload
+    check_dec_valid("180000001364000000000000000000000000000000007C00", "NaN", false)?
+    check_dec_valid("18000000136400000000000000000000000000000000FC00", "NaN", true)?
+    check_dec_degen("-NaN", "NaN", "18000000136400000000000000000000000000000000FC00", false)?
+    check_dec_valid("180000001364000000000000000000000000000000007E00", "NaN", true)?
+    check_dec_degen("sNaN", "NaN", "180000001364000000000000000000000000000000007E00", false)?
+    check_dec_valid("18000000136400000000000000000000000000000000FE00", "NaN", true)?
+    check_dec_degen("-sNaN", "NaN", "18000000136400000000000000000000000000000000FE00", false)?
+    check_dec_valid("180000001364001200000000000000000000000000007E00", "NaN", true)?
+
+    // Infinities and case-insensitive spellings
+    check_dec_valid("180000001364000000000000000000000000000000007800", "Infinity", false)?
+    check_dec_valid("18000000136400000000000000000000000000000000F800", "-Infinity", false)?
+    check_dec_degen("+infinity", "Infinity", "180000001364000000000000000000000000000000007800", false)?
+    check_dec_degen("infinity", "Infinity", "180000001364000000000000000000000000000000007800", false)?
+    check_dec_degen("infiniTY", "Infinity", "180000001364000000000000000000000000000000007800", false)?
+    check_dec_degen("inf", "Infinity", "180000001364000000000000000000000000000000007800", false)?
+    check_dec_degen("inF", "Infinity", "180000001364000000000000000000000000000000007800", false)?
+    check_dec_degen("-infinity", "-Infinity", "18000000136400000000000000000000000000000000F800", false)?
+    check_dec_degen("-infiniTy", "-Infinity", "18000000136400000000000000000000000000000000F800", false)?
+    check_dec_degen("-Inf", "-Infinity", "18000000136400000000000000000000000000000000F800", false)?
+    check_dec_degen("-inf", "-Infinity", "18000000136400000000000000000000000000000000F800", false)?
+    check_dec_degen("-inF", "-Infinity", "18000000136400000000000000000000000000000000F800", false)?
+
+    // Non-canonical invalid BID128 coefficients (combination form B -> treated as 0 with preserved sign & exp)
+    check_dec_valid("180000001364000000000000000000000000000000106C00", "0", true)?
+    check_dec_valid("18000000136400DCBA9876543210DEADBEEF00000010EC00", "-0", true)?
+    check_dec_valid("18000000136400FFFFFFFFFFFFFFFFFFFFFFFFFFFF116C00", "0E+3", true)?
+
+    // Classification helpers
+    assert Decimal128.nan().is_nan()
+    assert !Decimal128.nan().is_finite()
+    assert Decimal128.infinity().is_infinite()
+    assert !Decimal128.infinity().is_negative()
+    assert Decimal128.neg_infinity().is_infinite()
+    assert Decimal128.neg_infinity().is_negative()
+    assert Decimal128.zero().is_finite()
+    assert !Decimal128.zero().is_negative()
+}
+
+test "decimal128: regular values, 34-digit precision, plain vs exponential boundaries" {
+    check_dec_valid("180000001364000000000000000000000000000000403000", "0", false)?
+    check_dec_valid("1800000013640001000000000000000000000000003E3000", "0.1", false)?
+    check_dec_valid("1800000013640001000000000000000000000000003EB000", "-0.1", false)?
+    check_dec_valid("18000000136400D204000000000000000000000000343000", "0.001234", false)?
+    check_dec_valid("1800000013640040EF5A07000000000000000000002A3000", "0.00123400000", false)?
+    check_dec_valid("18000000136400F2AF967ED05C82DE3297FF6FDE3CFC2F00", "0.1234567890123456789012345678901234", false)?
+    check_dec_valid("18000000136400F2AF967ED05C82DE3297FF6FDE3CF22F00", "0.000001234567890123456789012345678901234", false)?
+    check_dec_valid("18000000136400F2AF967ED05C82DE3297FF6FDE3C40B000", "-1234567890123456789012345678901234", false)?
+    check_dec_valid("18000000136400FFFFFFFF638E8D37C087ADBE09EDFFDF00", "-9.999999999999999999999999999999999E+6144", false)?
+    check_dec_valid("18000000136400F2AF967ED05C82DE3297FF6FDE3CFEDF00", "-1.234567890123456789012345678901234E+6144", false)?
+    check_dec_valid("18000000136400EE020000000000000000000000003EB000", "-75.0", false)?
+    check_dec_valid("18000000136400EE020000000000000000000000003CB000", "-7.50", false)?
+    check_dec_valid("18000000136400EE0200000000000000000000000042B000", "-7.50E+3", false)?
+    check_dec_valid("18000000136400EE020000000000000000000000002EB000", "-7.50E-7", false)?
+    check_dec_valid("180000001364000500000000000000000000000000343000", "0.000005", false)?
+
+    // Degenerate forms: leading zeros, leading '+', leading '.', scientific boundary
+    check_dec_degen("+0.003", "0.003", "1800000013640003000000000000000000000000003A3000", false)?
+    check_dec_degen(".0", "0.0", "1800000013640000000000000000000000000000003E3000", false)?
+    check_dec_degen("-.0", "-0.0", "1800000013640000000000000000000000000000003EB000", false)?
+    check_dec_degen("+12.76", "12.76", "18000000136400FC040000000000000000000000003C3000", false)?
+    check_dec_degen("0.00000005", "5E-8", "180000001364000500000000000000000000000000303000", false)?
+    check_dec_degen("0.0000005", "5E-7", "180000001364000500000000000000000000000000323000", false)?
+    check_dec_degen("00.00005", "0.00005", "180000001364000500000000000000000000000000363000", false)?
+    check_dec_degen(".5", "0.5", "1800000013640005000000000000000000000000003E3000", false)?
+    check_dec_degen("-00345678.5432", "-345678.5432", "18000000136400185C0ACE0000000000000000000038B000", false)?
+    check_dec_degen("0.000000000", "0E-9", "1800000013640000000000000000000000000000002E3000", false)?
+    check_dec_degen("-0.000000000", "-0E-9", "1800000013640000000000000000000000000000002EB000", false)?
+    check_dec_degen("0.00000000", "0E-8", "180000001364000000000000000000000000000000303000", false)?
+    check_dec_degen("-0.00000000", "-0E-8", "18000000136400000000000000000000000000000030B000", false)?
+}
+
+test "decimal128: clamping, fold-downs, subnormals, and exact trailing-zero rounding" {
+    // Clamped high exponents (fold-down sequence from decimal128-5.json)
+    check_dec_degen("1E6112", "1.0E+6112", "180000001364000a00000000000000000000000000fe5f00", false)?
+    check_dec_degen("1E+6113", "1.00E+6113", "180000001364006400000000000000000000000000FE5F00", false)?
+    check_dec_degen("1E+6120", "1.000000000E+6120", "1800000013640000CA9A3B00000000000000000000FE5F00", false)?
+    check_dec_degen("1E+6144", "1.000000000000000000000000000000000E+6144", "18000000136400000000000A5BC138938D44C64D31FE5F00", false)?
+    check_dec_degen("-1E+6144", "-1.000000000000000000000000000000000E+6144", "18000000136400000000000A5BC138938D44C64D31FEDF00", false)?
+    check_dec_degen("1.23E+6144", "1.230000000000000000000000000000000E+6144", "18000000136400000000807F1BCF85B27059C8A43CFE5F00", false)?
+    check_dec_degen("-1.23E+6144", "-1.230000000000000000000000000000000E+6144", "18000000136400000000807F1BCF85B27059C8A43CFEDF00", false)?
+
+    // Clamped zeros with extreme exponents
+    check_dec_degen("0E+2147483647", "0E+6111", "180000001364000000000000000000000000000000FE5F00", false)?
+    check_dec_degen("0E-2147483647", "0E-6176", "180000001364000000000000000000000000000000000000", false)?
+    check_dec_degen("-0E+2147483647", "-0E+6111", "180000001364000000000000000000000000000000FEDF00", false)?
+    check_dec_degen("-0E-2147483647", "-0E-6176", "180000001364000000000000000000000000000000008000", false)?
+
+    // Subnormal numbers & exact subnormal rounding
+    check_dec_degen("0.100000000000000000000000000000000E-6143", "1.00000000000000000000000000000000E-6144", "180000001364000000000081EFAC855B416D2DEE04000000", false)?
+    check_dec_degen("-0.100000000000000000000000000000000E-6143", "-1.00000000000000000000000000000000E-6144", "180000001364000000000081EFAC855B416D2DEE04008000", false)?
+    check_dec_degen("0.000000000000000000000000000000010E-6143", "1.0E-6175", "180000001364000A00000000000000000000000000000000", false)?
+    check_dec_degen("0.00000000000000000000000000000001E-6143", "1E-6175", "180000001364000100000000000000000000000000020000", false)?
+    check_dec_degen("0.000000000000000000000000000000001E-6143", "1E-6176", "180000001364000100000000000000000000000000000000", false)?
+    check_dec_degen("10E-6177", "1E-6176", "180000001364000100000000000000000000000000000000", false)?
+    check_dec_degen("999999999999999999999999999999999e-6176", "9.99999999999999999999999999999999E-6144", "18000000136400FFFFFFFF095BC138938D44C64D31000000", false)?
+
+    // Exact rounding past 34 digits (all trailing trimmed digits are zero)
+    check_dec_degen("1.1111111111111111111111111111123450", "1.111111111111111111111111111112345", "1800000013640099761CC7B548F377DC80A131C836FE2F00", false)?
+    check_dec_degen("-1.1111111111111111111111111111123450", "-1.111111111111111111111111111112345", "1800000013640099761CC7B548F377DC80A131C836FEAF00", false)?
+    check_dec_degen(".100000000000000000000000000000000000000000000000000000000000", "0.1000000000000000000000000000000000", "18000000136400000000000A5BC138938D44C64D31FC2F00", false)?
+
+    // 10^999 (1 followed by 999 zeros) -> 1.000...0E+999
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1000u64)
+    big.push_byte('1')
+    for _ in 0u64..999u64 {
+        big.push_byte('0')
+    }
+    check_dec_degen(big.to_str()?, "1.000000000000000000000000000000000E+999", "18000000136400000000000a5bc138938d44c64d31cc3700", false)?
+}
+
+test "decimal128: parseErrors from decimal128-4, decimal128-6, and decimal128-7" {
+    // Syntax & empty errors
+    check_dec_err("")
+    check_dec_err(" ")
+    check_dec_err(" 1")
+    check_dec_err(" -1")
+    check_dec_err("1 ")
+    check_dec_err(" +1")
+    check_dec_err(" + 1")
+    check_dec_err(" - 1")
+    check_dec_err("12 ")
+    check_dec_err(".")
+    check_dec_err("..")
+    check_dec_err("..3")
+    check_dec_err(".13.3")
+    check_dec_err("1..3")
+    check_dec_err("1.3.4")
+    check_dec_err("1.34.")
+    check_dec_err("0000..")
+    check_dec_err(".0000.")
+    check_dec_err("00..00")
+    check_dec_err(".e")
+    check_dec_err("1e")
+    check_dec_err("1E")
+    check_dec_err("1e-")
+    check_dec_err("1ee")
+    check_dec_err("E01")
+    check_dec_err("e100")
+    check_dec_err("e+1")
+    check_dec_err("E+1")
+    check_dec_err(".e+1")
+    check_dec_err("+.e+1")
+    check_dec_err(".E+1")
+    check_dec_err("+.E+1")
+    check_dec_err("-.e+")
+    check_dec_err("-.e")
+    check_dec_err("-.E+")
+    check_dec_err("-.E")
+    // Duplicate / misplaced signs
+    check_dec_err("+-32.4")
+    check_dec_err("-+32.4")
+    check_dec_err("--32.4")
+    check_dec_err("++1")
+    check_dec_err("--1")
+    check_dec_err("-+1")
+    check_dec_err("+-1")
+    check_dec_err("-1-")
+    check_dec_err("-32.-4")
+    check_dec_err("32.0-")
+    check_dec_err("32.4E--21")
+    check_dec_err("32.4E-2-1")
+    check_dec_err("32.4E+-21")
+    check_dec_err("1E++1")
+    check_dec_err("1E--1")
+    check_dec_err("1E+-1")
+    check_dec_err("1E-+1")
+    check_dec_err("12e++")
+    // Near-specials & garbage
+    check_dec_err("E")
+    check_dec_err("invalid")
+    check_dec_err("i")
+    check_dec_err("in")
+    check_dec_err("-in")
+    check_dec_err("Infi")
+    check_dec_err("Infin")
+    check_dec_err("Infini")
+    check_dec_err("Infinit")
+    check_dec_err("0Inf")
+    check_dec_err("-0Inf")
+    check_dec_err("9Inf")
+    check_dec_err("-9Inf")
+    check_dec_err("0sNaN")
+    check_dec_err("Na")
+    check_dec_err("-Na")
+    check_dec_err("qNaN")
+    check_dec_err("xNaN")
+    check_dec_err("-sNa")
+    check_dec_err("+.Inf")
+    check_dec_err(".NaN")
+    check_dec_err("-.NaN")
+    check_dec_err("+.sNaN")
+    check_dec_err("1.23abc")
+    check_dec_err("1.23abcE+02")
+    check_dec_err("1.23E+0aabs2")
+    check_dec_err("1e1.0")
+    check_dec_err("1E+1.2")
+    check_dec_err("1e.1")
+    check_dec_err("1e1.")
+    check_dec_err("1e123e")
+    check_dec_err("7e99999a")
+    check_dec_err("123,65")
+    check_dec_err("111E1e+3")
+    // Overflow, underflow, and inexact rounding
+    check_dec_err("1E+6145")
+    check_dec_err("-1E+6145")
+    check_dec_err("10E+6144")
+    check_dec_err("1E-6177")
+    check_dec_err("-1E-6177")
+    check_dec_err("11E-6177")
+    check_dec_err("1.1111111111111111111111111111123451")
+    check_dec_err("12345678901234567890123456789012345")
+}

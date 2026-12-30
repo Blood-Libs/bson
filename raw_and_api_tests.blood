@@ -1,0 +1,421 @@
+/// Comprehensive unit & zero-allocation budget tests for `RawDocument`, `RawArray`, `Document`,
+/// `ObjectId`, `DateTime`, `Timestamp`, `Binary`, `Regex`, `DecodeOptions`, and `EncodeOptions`.
+namespace bson
+
+// ---------------------------------------------------------------------------
+// Zero-allocation @budget(max_heap_allocs: 0) proofs for RawDocument / RawArray
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_raw_lookup_and_validate(bytes: [u8]) -> bool fails { BsonError } {
+    let raw: RawDocument = RawDocument.from_bytes_validated(bytes, DecodeOptions.default())?
+    if raw.is_empty() { return false }
+
+    // Walk every element with RawIter (0 allocs)
+    let it: RawIter = raw.iter()
+    let count: u64 = 0u64
+    while true {
+        match it.next()? {
+            .None => break,
+            .Some(_) => count += 1u64,
+        }
+    }
+    if count != 12u64 { return false }
+
+    // Direct O(n) key lookups with 0 allocs
+    let i32_v: i32 = raw.get_i32("i32")? ?? 0i32
+    let i64_v: i64 = raw.get_i64("i64")? ?? 0i64
+    let f64_v: f64 = raw.get_f64("dbl")? ?? 0.0
+    let bool_v: bool = raw.get_bool("flag")? ?? false
+    let dt_v: i64 = raw.get_datetime("dt")? ?? 0i64
+    let ts_v: Timestamp = raw.get_timestamp("ts")? ?? Timestamp.new(0u32, 0u32)
+    let oid_v: ObjectId = raw.get_object_id("oid")? ?? ObjectId.zero()
+    let dec_v: Decimal128 = raw.get_decimal128("dec")? ?? Decimal128.zero()
+    let s_bytes: [u8] = raw.get_str_bytes("str")? ?? b""
+    let bin_v: RawBinary = raw.get_binary("bin")? ?? RawBinary { subtype: .Generic, bytes: b"" }
+    let sub: RawDocument = raw.get_document("sub")? ?? raw
+    let arr: RawArray = raw.get_array("arr")? ?? RawArray.from_bytes(b"\x05\x00\x00\x00\x00")?
+
+    let sub_k: i32 = sub.get_i32("nested")? ?? 0i32
+    let arr_n: u64 = arr.count()?
+    let arr_0: i32 = arr.get_i32(0u64)? ?? 0i32
+    let arr_1_bytes: [u8] = arr.get_str_bytes(1u64)? ?? b""
+    let missing: Option<RawElement> = raw.get_raw("does_not_exist")?
+
+    i32_v == -42i32
+        && i64_v == 9000000000000i64
+        && f64_v == 3.5
+        && bool_v
+        && dt_v == 1700000000000i64
+        && ts_v.time == 12345u32
+        && ts_v.increment == 7u32
+        && oid_v.timestamp_seconds() == 0x56E1FC72u32
+        && dec_v.is_finite()
+        && std.bytes.eq(s_bytes, b"hello bson")
+        && bin_v.subtype == .UserDefined(0x80u8)
+        && std.bytes.eq(bin_v.bytes, b"\xDE\xAD\xBE\xEF")
+        && sub_k == 99i32
+        && arr_n == 2u64
+        && arr_0 == 7i32
+        && std.bytes.eq(arr_1_bytes, b"two")
+        && missing.is_none()
+}
+
+test "raw: zero heap allocation validation, iteration, and typed lookup" {
+    let doc: Document = Document.new()
+    doc.insert("i32", .Int32(-42i32))
+    doc.insert("i64", .Int64(9000000000000i64))
+    doc.insert("dbl", .Double(3.5))
+    doc.insert("flag", .Boolean(true))
+    doc.insert("dt", .DateTime(1700000000000i64))
+    doc.insert("ts", .Timestamp(Timestamp.new(12345u32, 7u32)))
+    doc.insert("oid", .ObjectId(ObjectId.parse_str("56e1fc72e0c917e9c4714161")?))
+    doc.insert("dec", .Decimal128(Decimal128.parse_str("123.456")?))
+    doc.insert("str", .String("hello bson"))
+    let bin_bytes: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    doc.insert("bin", .Binary(Binary.new(.UserDefined(0x80u8), move bin_bytes)))
+
+    let sub: Document = Document.new()
+    sub.insert("nested", .Int32(99i32))
+    doc.insert("sub", .Document(move sub))
+
+    let arr: Vec<Bson> = [.Int32(7i32), .String("two")]
+    doc.insert("arr", .Array(move arr))
+
+    let encoded: Vec<u8> = encode(doc)?
+    assert zero_alloc_raw_lookup_and_validate(encoded.view_of())?
+
+    // Also test owned convenience accessors and RawRegex / RawCodeWithScope / RawDbPointer
+    let raw: RawDocument = RawDocument.from_bytes(encoded.view_of())?
+    assert raw.get_str("str")? == .Some("hello bson")
+    let raw_arr: RawArray = raw.get_array("arr")? ?? RawArray.from_bytes(b"\x05\x00\x00\x00\x00")?
+    assert raw_arr.get_str(1u64)? == .Some("two")
+    assert raw_arr.to_vec()?.len() == 2u64
+    assert raw.to_document()? == doc
+}
+
+test "raw: regex, code_with_scope, dbpointer, and type mismatch errors" {
+    let doc: Document = Document.new()
+    doc.insert("re", .RegularExpression(Regex.new("^[a-z]+$", "mi")?))
+    let scope: Document = Document.new()
+    scope.insert("x", .Int32(10i32))
+    doc.insert("cws", .JavaScriptCodeWithScope("return x", move scope))
+    doc.insert("dbp", .DbPointer(DbPointer.new("mydb.users", ObjectId.parse_str("0123456789abcdef01234567")?)))
+
+    let bytes: Vec<u8> = encode(doc)?
+    let raw: RawDocument = RawDocument.from_bytes_validated(bytes.view_of(), DecodeOptions.default())?
+
+    let e_re: RawElement = raw.get_raw("re")? ?? fail BsonError.UnexpectedEof { at: 0u64 }
+    let r_re: RawRegex = e_re.as_regex(raw.as_bytes())?
+    assert std.bytes.eq(r_re.pattern, b"^[a-z]+$")
+    assert std.bytes.eq(r_re.options, b"im")
+
+    let e_cws: RawElement = raw.get_raw("cws")? ?? fail BsonError.UnexpectedEof { at: 0u64 }
+    let r_cws: RawCodeWithScope = e_cws.as_code_with_scope(raw.as_bytes())?
+    assert std.bytes.eq(r_cws.code, b"return x")
+    assert r_cws.scope.get_i32("x")? == .Some(10i32)
+
+    let e_dbp: RawElement = raw.get_raw("dbp")? ?? fail BsonError.UnexpectedEof { at: 0u64 }
+    let r_dbp: RawDbPointer = e_dbp.as_db_pointer(raw.as_bytes())?
+    assert std.bytes.eq(r_dbp.ns, b"mydb.users")
+    assert r_dbp.id.to_hex() == "0123456789abcdef01234567"
+
+    // Wrong type lookup fails TypeMismatch
+    let wrong: Result<Option<i32>, BsonError> = try raw.get_i32("re")
+    assert wrong.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Document API: ordering, mutation, typed getters, Bson accessors
+// ---------------------------------------------------------------------------
+
+test "document: preserves insertion order across insert, replace, and remove" {
+    let doc: Document = Document.new()
+    assert doc.is_empty()
+    assert doc.len() == 0u64
+
+    doc.insert("first", .Int32(1i32))
+    doc.insert("second", .String("two"))
+    doc.insert("third", .Boolean(true))
+    doc.insert("fourth", .Null)
+    assert doc.len() == 4u64
+    assert doc.contains_key("second")
+    assert doc.is_null("fourth")
+    assert !doc.is_null("first")
+
+    // Replacing existing key keeps its original slot position
+    let old: Option<Bson> = doc.replace("second", .Int64(222i64))
+    assert old == .Some(.String("two"))
+    assert doc.key_view_at(1u64) == .Some("second")
+    assert doc.get_i64("second") == .Some(222i64)
+    assert doc.get_str("second").is_none()
+
+    // Removing shifts remaining entries while preserving relative insertion order
+    let removed: Option<Bson> = doc.remove("first")
+    assert removed == .Some(.Int32(1i32))
+    assert doc.len() == 3u64
+    let ks: Vec<str> = doc.keys()
+    assert ks.len() == 3u64
+    assert ks[0] == "second"
+    assert ks[1] == "third"
+    assert ks[2] == "fourth"
+
+    // for_each visits in insertion order
+    let seen: Vec<str> = Vec.new<str>()
+    doc.for_each { k, _v =>
+        seen.push(k.clone())
+    }
+    assert seen.len() == 3u64
+    assert seen[0] == "second"
+    assert seen[1] == "third"
+    assert seen[2] == "fourth"
+
+    doc.clear()
+    assert doc.is_empty()
+}
+
+test "document: typed getters and Bson accessors cover all types" {
+    let doc: Document = Document.with_capacity(16u64)
+    let oid: ObjectId = ObjectId.parse_str("507f1f77bcf86cd799439011")?
+    let dec: Decimal128 = Decimal128.parse_str("99.95")?
+    let ts: Timestamp = Timestamp.new(100u32, 2u32)
+    let bin: Binary = Binary.generic([1u8, 2u8, 3u8])
+    let sub: Document = Document.new()
+    sub.insert("k", .String("v"))
+
+    doc.insert("d", .Double(2.5))
+    doc.insert("s", .String("hi"))
+    doc.insert("doc", .Document(move sub))
+    doc.insert("arr", .Array([.Int32(1i32), .Int32(2i32)]))
+    doc.insert("bin", .Binary(move bin))
+    doc.insert("undef", .Undefined)
+    doc.insert("oid", .ObjectId(oid))
+    doc.insert("b", .Boolean(false))
+    doc.insert("dt", .DateTime(123456i64))
+    doc.insert("n", .Null)
+    doc.insert("re", .RegularExpression(Regex.new("abc", "xi")?))
+    doc.insert("dbp", .DbPointer(DbPointer.new("db.col", oid)))
+    doc.insert("js", .JavaScriptCode("1+1"))
+    doc.insert("sym", .Symbol("sym"))
+    doc.insert("i32", .Int32(42i32))
+    doc.insert("ts", .Timestamp(ts))
+    doc.insert("i64", .Int64(-999i64))
+    doc.insert("dec", .Decimal128(dec))
+    doc.insert("min", .MinKey)
+    doc.insert("max", .MaxKey)
+
+    assert doc.get_f64("d") == .Some(2.5)
+    assert doc.get_str("s") == .Some("hi")
+    assert doc.get_document("doc") is .Some(sd) && sd.get_str("k") == .Some("v")
+    assert doc.get_array("arr") is .Some(ar) && ar.len() == 2u64
+    assert doc.get_binary("bin") is .Some(bn) && bn.bytes.len() == 3u64
+    assert doc.get_object_id("oid") == .Some(oid)
+    assert doc.get_bool("b") == .Some(false)
+    assert doc.get_datetime("dt") == .Some(123456i64)
+    assert doc.get_regex("re") is .Some(re) && re.options == "ix"
+    assert doc.get_i32("i32") == .Some(42i32)
+    assert doc.get_timestamp("ts") == .Some(ts)
+    assert doc.get_i64("i64") == .Some(-999i64)
+    assert doc.get_decimal128("dec") == .Some(dec)
+
+    assert doc.get("undef") is .Some(u) && u.is_undefined()
+    assert doc.get("min") is .Some(mn) && mn.is_min_key()
+    assert doc.get("max") is .Some(mx) && mx.is_max_key()
+    assert doc.get("js") is .Some(js) && js.as_javascript_code() == .Some("1+1")
+    assert doc.get("sym") is .Some(sy) && sy.as_symbol() == .Some("sym")
+    assert doc.get("dbp") is .Some(dp) && dp.as_db_pointer() is .Some(p) && p.ns == "db.col"
+
+    // Double equality is bit-exact (-0.0 != +0.0)
+    assert Bson.Double(0.0) != Bson.Double(-0.0)
+    assert Bson.Double(std.f64.NAN) == Bson.Double(std.f64.NAN)
+}
+
+// ---------------------------------------------------------------------------
+// ObjectId, DateTime, and Timestamp tests
+// ---------------------------------------------------------------------------
+
+test "objectid: parse, format, parts, timestamp, and ordering" {
+    let oid: ObjectId = ObjectId.parse_str("53E37D08776f724e42000001")?
+    assert oid.to_hex() == "53e37d08776f724e42000001"
+    assert oid.timestamp_seconds() == 0x53E37D08u32
+    assert oid.timestamp_millis() == 0x53E37D08i64 * 1000i64
+    assert oid.counter() == 1u32
+
+    let built: ObjectId = ObjectId.from_parts(0x53E37D08u32, [0x77u8, 0x6Fu8, 0x72u8, 0x4Eu8, 0x42u8], 1u32)
+    assert built == oid
+    assert ObjectId.zero() < oid
+    assert oid < ObjectId.max()
+
+    // Error cases
+    let bad_len: Result<ObjectId, BsonError> = try ObjectId.parse_str("53e37d")
+    assert bad_len.is_err()
+    let bad_hex: Result<ObjectId, BsonError> = try ObjectId.parse_str("53e37d08776f724e4200000g")
+    assert bad_hex.is_err()
+    let bad_slice: Result<ObjectId, BsonError> = try ObjectId.from_slice(b"short")
+    assert bad_slice.is_err()
+}
+
+test "datetime: RFC 3339 leap years, timezone offsets, fractional truncation, and bounds" {
+    // Leap years
+    assert parse_datetime_rfc3339("2000-02-29T00:00:00Z")? == 951782400000i64
+    assert format_datetime_rfc3339(951782400000i64)? == "2000-02-29T00:00:00Z"
+    assert parse_datetime_rfc3339("2024-02-29T23:59:59.999Z")? == 1709251199999i64
+    assert format_datetime_rfc3339(1709251199999i64)? == "2024-02-29T23:59:59.999Z"
+
+    // Non-leap Feb 29 rejected
+    let r_1900: Result<i64, BsonError> = try parse_datetime_rfc3339("1900-02-29T00:00:00Z")
+    assert r_1900.is_err()
+    let r_2023: Result<i64, BsonError> = try parse_datetime_rfc3339("2023-02-29T00:00:00Z")
+    assert r_2023.is_err()
+
+    // Timezone offsets (+05:30 and -03:00) and lowercase 't'/'z'
+    assert parse_datetime_rfc3339("1970-01-01T05:30:00+05:30")? == 0i64
+    assert parse_datetime_rfc3339("1969-12-31t21:00:00-03:00")? == 0i64
+    assert parse_datetime_rfc3339("1970-01-01t00:00:00.5z")? == 500i64
+    assert parse_datetime_rfc3339("1970-01-01T00:00:00.123456789Z")? == 123i64
+
+    // Relaxed ISO range boundaries: 1970-01-01 .. 9999-12-31 vs negative and Y10K
+    assert datetime_is_relaxed_iso(0i64)
+    assert datetime_is_relaxed_iso(RELAXED_DATE_MAX_MS)
+    assert format_datetime_rfc3339(RELAXED_DATE_MAX_MS)? == "9999-12-31T23:59:59.999Z"
+    assert parse_datetime_rfc3339("9999-12-31T23:59:59.999Z")? == RELAXED_DATE_MAX_MS
+    assert !datetime_is_relaxed_iso(-1i64)
+    assert !datetime_is_relaxed_iso(RELAXED_DATE_MAX_MS + 1i64)
+
+    // Timestamp LE wire order: increment first, time second
+    let ts: Timestamp = Timestamp.new(0x11223344u32, 0x55667788u32)
+    let tb: [u8; 8] = ts.to_le_bytes()
+    assert tb[0] == 0x88u8 && tb[3] == 0x55u8 && tb[4] == 0x44u8 && tb[7] == 0x11u8
+    assert Timestamp.from_le_bytes(tb) == ts
+}
+
+// ---------------------------------------------------------------------------
+// Options, Limits, Streaming, and Security Enforcement
+// ---------------------------------------------------------------------------
+
+test "options: max_doc_size, max_depth, strict_array_keys, decode_prefix, and encode_into" {
+    // 1. max_doc_size enforcement on encode and decode
+    let d: Document = Document.new()
+    d.insert("payload", .String("0123456789abcdef"))
+    let bytes: Vec<u8> = encode(d)?
+    assert bytes.len() > 20u64
+
+    let small_dec: Result<Document, BsonError> = try decode_with(bytes.view_of(), DecodeOptions { max_doc_size: 16u64 })
+    assert small_dec.is_err()
+    let small_enc: Result<Vec<u8>, BsonError> = try encode_with(d, EncodeOptions { max_doc_size: 16u64 })
+    assert small_enc.is_err()
+
+    // 2. max_depth enforcement on encode, decode, and RawDocument.from_bytes_validated
+    let nested: Document = Document.new()
+    nested.insert("leaf", .Int32(1i32))
+    for _ in 0u64..10u64 {
+        let outer: Document = Document.new()
+        outer.insert("child", .Document(move nested))
+        nested = move outer
+    }
+    let deep_bytes: Vec<u8> = encode(nested)?
+    let ok_10: Document = decode_with(deep_bytes.view_of(), DecodeOptions { max_depth: 10u64 })?
+    assert ok_10 == nested
+    let fail_5: Result<Document, BsonError> = try decode_with(deep_bytes.view_of(), DecodeOptions { max_depth: 5u64 })
+    assert fail_5.is_err()
+    let fail_raw_5: Result<RawDocument, BsonError> = try RawDocument.from_bytes_validated(deep_bytes.view_of(), DecodeOptions { max_depth: 5u64 })
+    assert fail_raw_5.is_err()
+    let fail_enc_5: Result<Vec<u8>, BsonError> = try encode_with(nested, EncodeOptions { max_depth: 5u64 })
+    assert fail_enc_5.is_err()
+
+    // 3. strict_array_keys rejects degenerate non-"0" array key
+    let degen_arr: Vec<u8> = std.enc.hex_decode_vec("150000000461000D000000106162000A0000000000")?
+    let ok_lenient: Document = decode(degen_arr.view_of())?
+    assert ok_lenient.get_array("a") is .Some(a) && a.len() == 1u64
+    let fail_strict: Result<Document, BsonError> = try decode_with(degen_arr.view_of(), DecodeOptions { strict_array_keys: true })
+    assert fail_strict.is_err()
+    let fail_raw_strict: Result<RawDocument, BsonError> = try RawDocument.from_bytes_validated(degen_arr.view_of(), DecodeOptions { strict_array_keys: true })
+    assert fail_raw_strict.is_err()
+
+    // 4. Multi-document streaming via encode_into + decode_prefix
+    let d1: Document = Document.new()
+    d1.insert("n", .Int32(1i32))
+    let d2: Document = Document.new()
+    d2.insert("n", .Int32(2i32))
+    let stream: Vec<u8> = Vec.new<u8>()
+    encode_into(d1, mut stream)?
+    encode_into(d2, mut stream)?
+    let (out1, c1): (Document, u64) = decode_prefix(stream.view_of(), DecodeOptions.default())?
+    assert out1 == d1
+    let (out2, c2): (Document, u64) = decode_prefix(stream.view_of()[c1..stream.len()], DecodeOptions.default())?
+    assert out2 == d2
+    assert c1 + c2 == stream.len()
+
+    // 5. Embedded NUL in document key rejected on encode
+    let bad_doc: Document = Document.new()
+    bad_doc.insert("a\0b", .Int32(1i32))
+    let bad_enc: Result<Vec<u8>, BsonError> = try encode(bad_doc)
+    assert bad_enc.is_err()
+}
+
+test "api: ElementType, BinarySubtype, top-level from_extjson, duplicate keys, and Show/format" {
+    // All 21 ElementType tags round-trip u8 <-> ElementType and have non-empty names
+    let valid_tags: [u8; 21] = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+        0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8, 0x0Du8, 0x0Eu8,
+        0x0Fu8, 0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x7Fu8, 0xFFu8,
+    ]
+    for tag in valid_tags {
+        let et_opt: Option<ElementType> = ElementType.from_u8(tag)
+        assert et_opt.is_some()
+        if et_opt is .Some(et) {
+            assert et.to_u8() == tag
+            assert !et.name().is_empty()
+        }
+    }
+    assert ElementType.from_u8(0x00u8).is_none()
+    assert ElementType.from_u8(0x14u8).is_none()
+    assert ElementType.from_u8(0x80u8).is_none()
+
+    // BinarySubtype equality and ordering match wire byte
+    assert BinarySubtype.Generic == BinarySubtype.UserDefined(0x00u8)
+    assert BinarySubtype.from_u8(0x09u8) == BinarySubtype.Vector
+    assert BinarySubtype.from_u8(0x0Au8) == BinarySubtype.Reserved(0x0Au8)
+    assert BinarySubtype.from_u8(0x80u8) == BinarySubtype.UserDefined(0x80u8)
+    assert BinarySubtype.Generic < BinarySubtype.Uuid
+    assert BinarySubtype.Uuid < BinarySubtype.UserDefined(0x80u8)
+
+    // Top-level from_extjson supports scalars, arrays, and wrapper types; document_from_extjson rejects them
+    assert from_extjson("null")? == .Null
+    assert from_extjson("true")? == .Boolean(true)
+    assert from_extjson("42")? == .Int32(42i32)
+    assert from_extjson("3000000000")? == .Int64(3000000000i64)
+    assert from_extjson("-0.0")? == .Double(-0.0)
+    assert from_extjson("{\"$$oid\":\"507f1f77bcf86cd799439011\"}")? == .ObjectId(ObjectId.parse_str("507f1f77bcf86cd799439011")?)
+    assert from_extjson("[1,2,3]")? == .Array([.Int32(1i32), .Int32(2i32), .Int32(3i32)])
+
+    let not_doc_1: Result<Document, BsonError> = try document_from_extjson("{\"$$oid\":\"507f1f77bcf86cd799439011\"}")
+    assert not_doc_1.is_err()
+    let not_doc_2: Result<Document, BsonError> = try document_from_extjson("[1,2,3]")
+    assert not_doc_2.is_err()
+
+    // Duplicate keys in raw BSON: RawIter yields both, Document uses last-key-wins
+    // { "a": 1, "a": 2 }
+    let dup_bytes: Vec<u8> = std.enc.hex_decode_vec("13000000106100010000001061000200000000")?
+    let raw_dup: RawDocument = RawDocument.from_bytes_validated(dup_bytes.view_of(), DecodeOptions.default())?
+    let it: RawIter = raw_dup.iter()
+    let e1: Option<RawElement> = it.next()?
+    let e2: Option<RawElement> = it.next()?
+    let e3: Option<RawElement> = it.next()?
+    assert e1 is .Some(x1) && x1.as_i32(raw_dup.as_bytes())? == 1i32
+    assert e2 is .Some(x2) && x2.as_i32(raw_dup.as_bytes())? == 2i32
+    assert e3.is_none()
+    let doc_dup: Document = raw_dup.to_document()?
+    assert doc_dup.len() == 1u64
+    assert doc_dup.get_i32("a") == .Some(2i32)
+
+    // Show & BsonError.format smoke checks
+    let ts_str: str = "${Timestamp.new(10u32, 2u32)}"
+    assert ts_str == "Timestamp(10, 2)"
+    let dt_str: str = "${DateTime.from_millis(0i64)}"
+    assert dt_str == "DateTime(\"1970-01-01T00:00:00Z\")"
+    let re_str: str = "${Regex.new("foo", "im")?}"
+    assert re_str == "/foo/im"
+    let err_msg: str = (BsonError.InvalidBoolean { byte: 2u8, at: 7u64 }).format()
+    assert err_msg.contains("boolean")
+}

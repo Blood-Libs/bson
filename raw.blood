@@ -1,0 +1,877 @@
+/// Zero-copy `RawDocument` and `RawArray` readers over borrowed `[u8]` BSON slices.
+///
+/// Inspired by `bson::RawDocument` / `bson::RawArray` in `mongodb/bson-rust`:
+/// - `RawDocument.from_bytes` validates the BSON envelope in O(1) with 0 heap allocations.
+/// - `RawDocument.from_bytes_validated` validates the entire nested BSON tree with 0 heap allocations.
+/// - `RawIter.next` and `RawDocument.get_raw` walk elements in O(n) with 0 heap allocations and
+///   yield offset-based `RawElement` views (`key_start..key_end`, `elem_type`, `val_start..val_end`).
+namespace bson
+
+/// A zero-copy offset descriptor for a single BSON element inside a `RawDocument` or `RawArray`.
+@derive(Copy, Eq, Show)
+pub struct RawElement {
+    /// Start byte offset of the UTF-8 CString key inside the parent document's byte slice.
+    pub key_start: u64,
+    /// Exclusive end byte offset of the key (pointing at the key's `0x00` terminator).
+    pub key_end: u64,
+    /// BSON element type tag.
+    pub elem_type: ElementType,
+    /// Start byte offset of the raw element value payload.
+    pub val_start: u64,
+    /// Exclusive end byte offset of the raw element value payload.
+    pub val_end: u64,
+}
+
+/// Zero-copy borrowed BSON binary value (`subtype` + slice of payload bytes).
+@derive(Copy)
+pub struct RawBinary {
+    pub subtype: BinarySubtype,
+    pub bytes: [u8],
+}
+
+/// Zero-copy borrowed BSON regex (`pattern` + `options` as validated UTF-8 byte slices).
+@derive(Copy)
+pub struct RawRegex {
+    pub pattern: [u8],
+    pub options: [u8],
+}
+
+/// Zero-copy borrowed BSON JavaScriptCodeWithScope (`code` UTF-8 bytes + `scope` RawDocument).
+@derive(Copy)
+pub struct RawCodeWithScope {
+    pub code: [u8],
+    pub scope: RawDocument,
+}
+
+/// Zero-copy borrowed BSON DBPointer (`ns` UTF-8 bytes + `ObjectId`).
+@derive(Copy)
+pub struct RawDbPointer {
+    pub ns: [u8],
+    pub id: ObjectId,
+}
+
+/// Zero-copy view over a BSON 1.1 document stored in a `[u8]` slice.
+@derive(Copy)
+pub struct RawDocument {
+    priv bytes: [u8],
+}
+
+/// Zero-copy view over a BSON 1.1 array stored in a `[u8]` slice.
+@derive(Copy)
+pub struct RawArray {
+    priv doc: RawDocument,
+}
+
+/// Zero-allocation sequential iterator over the elements of a `RawDocument` or `RawArray`.
+@derive(Copy)
+pub struct RawIter {
+    priv bytes: [u8],
+    priv offset: u64,
+    priv terminator: u64,
+    priv valid: bool,
+}
+
+// ---------------------------------------------------------------------------
+// RawDocument construction & upfront validation
+// ---------------------------------------------------------------------------
+
+/// Wrap a `[u8]` slice as a `RawDocument`, validating the BSON envelope in O(1) (size >= 5,
+/// exact length match, trailing `0x00` EOO byte) with zero heap allocations.
+/// Individual elements are validated lazily as you iterate or look them up.
+@inline
+pub fn RawDocument.from_bytes(bytes: [u8]) -> RawDocument fails { BsonError } {
+    let n: u64 = bytes.len()
+    if n < MIN_BSON_DOCUMENT_SIZE {
+        fail BsonError.UnexpectedEof { at: n }
+    }
+    let declared: i32 = std.bytes.load_u32_le(bytes, 0u64).to_i32()
+    if declared < MIN_BSON_DOCUMENT_SIZE.to_i32() {
+        fail BsonError.InvalidDocumentSize { size: declared, available: n }
+    }
+    let ulen: u64 = declared.to_u64()
+    if ulen > n {
+        fail BsonError.InvalidDocumentSize { size: declared, available: n }
+    }
+    if ulen < n {
+        fail BsonError.TrailingBytes { expected: ulen, actual: n }
+    }
+    if bytes[ulen - 1u64] != 0u8 {
+        fail BsonError.MissingNullTerminator { at: ulen - 1u64 }
+    }
+    RawDocument { bytes }
+}
+
+/// Upfront, zero-allocation recursive validation of an entire BSON document tree.
+priv fn validate_raw_doc_depth(bytes: [u8], start: u64, end: u64, is_array: bool, depth: u64, opts: DecodeOptions) fails { BsonError } {
+    if depth > opts.max_depth {
+        fail BsonError.MaxDepthExceeded { max_depth: opts.max_depth }
+    }
+    let doc_len: u64 = end - start
+    if doc_len < MIN_BSON_DOCUMENT_SIZE {
+        fail BsonError.UnexpectedEof { at: start }
+    }
+    if doc_len > opts.max_doc_size {
+        fail BsonError.DocumentTooLarge { size: doc_len, max_size: opts.max_doc_size }
+    }
+    let declared: i32 = std.bytes.load_u32_le(bytes, start).to_i32()
+    if declared < 5i32 || declared.to_u64() != doc_len {
+        fail BsonError.InvalidDocumentSize { size: declared, available: doc_len }
+    }
+    let eoo: u64 = end - 1u64
+    if bytes[eoo] != 0u8 {
+        fail BsonError.MissingNullTerminator { at: eoo }
+    }
+    let pos: u64 = start + 4u64
+    let idx: u64 = 0u64
+    while pos < eoo {
+        let tag_byte: u8 = bytes[pos]
+        let tag: ElementType = match ElementType.from_u8(tag_byte) {
+            .Some(t) => t,
+            .None => fail BsonError.InvalidElementType { tag: tag_byte, at: pos },
+        }
+        pos += 1u64
+        let key_start: u64 = pos
+        let nul: u64 = std.bytes.find_byte(bytes, pos, eoo, 0u8)
+        if nul >= eoo {
+            fail BsonError.MissingNullTerminator { at: eoo }
+        }
+        if !std.bytes.is_valid_utf8_range(bytes, key_start, nul) {
+            fail BsonError.InvalidUtf8 { at: key_start }
+        }
+        if is_array && opts.strict_array_keys && !key_matches_index(bytes[key_start..nul], idx) {
+            fail BsonError.InvalidArrayKey { expected: idx, at: key_start }
+        }
+        pos = nul + 1u64
+        match tag {
+            .Double | .Int64 | .DateTime | .Timestamp => {
+                if eoo - pos < 8u64 { fail BsonError.UnexpectedEof { at: pos } }
+                pos += 8u64
+            },
+            .Int32 => {
+                if eoo - pos < 4u64 { fail BsonError.UnexpectedEof { at: pos } }
+                pos += 4u64
+            },
+            .Boolean => {
+                if eoo - pos < 1u64 { fail BsonError.UnexpectedEof { at: pos } }
+                if bytes[pos] > 1u8 { fail BsonError.InvalidBoolean { byte: bytes[pos], at: pos } }
+                pos += 1u64
+            },
+            .ObjectId => {
+                if eoo - pos < 12u64 { fail BsonError.UnexpectedEof { at: pos } }
+                pos += 12u64
+            },
+            .Decimal128 => {
+                if eoo - pos < 16u64 { fail BsonError.UnexpectedEof { at: pos } }
+                pos += 16u64
+            },
+            .Null | .Undefined | .MinKey | .MaxKey => {},
+            .String | .JavaScriptCode | .Symbol => {
+                if eoo - pos < 4u64 { fail BsonError.UnexpectedEof { at: pos } }
+                let slen: i32 = std.bytes.load_u32_le(bytes, pos).to_i32()
+                if slen < 1i32 { fail BsonError.InvalidLength { len: slen, at: pos } }
+                let ulen: u64 = slen.to_u64()
+                if eoo - pos < 4u64 + ulen { fail BsonError.UnexpectedEof { at: pos } }
+                let s_start: u64 = pos + 4u64
+                let s_end: u64 = s_start + ulen - 1u64
+                if bytes[s_end] != 0u8 { fail BsonError.MissingNullTerminator { at: s_end } }
+                if !std.bytes.is_valid_utf8_range(bytes, s_start, s_end) {
+                    fail BsonError.InvalidUtf8 { at: s_start }
+                }
+                pos = s_end + 1u64
+            },
+            .EmbeddedDocument => {
+                if eoo - pos < MIN_BSON_DOCUMENT_SIZE { fail BsonError.UnexpectedEof { at: pos } }
+                let slen: i32 = std.bytes.load_u32_le(bytes, pos).to_i32()
+                if slen < 5i32 { fail BsonError.InvalidDocumentSize { size: slen, available: eoo - pos } }
+                let ulen: u64 = slen.to_u64()
+                if eoo - pos < ulen { fail BsonError.UnexpectedEof { at: pos } }
+                validate_raw_doc_depth(bytes, pos, pos + ulen, false, depth + 1u64, opts)?
+                pos += ulen
+            },
+            .Array => {
+                if eoo - pos < MIN_BSON_DOCUMENT_SIZE { fail BsonError.UnexpectedEof { at: pos } }
+                let slen: i32 = std.bytes.load_u32_le(bytes, pos).to_i32()
+                if slen < 5i32 { fail BsonError.InvalidDocumentSize { size: slen, available: eoo - pos } }
+                let ulen: u64 = slen.to_u64()
+                if eoo - pos < ulen { fail BsonError.UnexpectedEof { at: pos } }
+                validate_raw_doc_depth(bytes, pos, pos + ulen, true, depth + 1u64, opts)?
+                pos += ulen
+            },
+            .Binary => {
+                if eoo - pos < 5u64 { fail BsonError.UnexpectedEof { at: pos } }
+                let blen: i32 = std.bytes.load_u32_le(bytes, pos).to_i32()
+                if blen < 0i32 { fail BsonError.InvalidLength { len: blen, at: pos } }
+                let ulen: u64 = blen.to_u64()
+                if eoo - pos < 5u64 + ulen { fail BsonError.UnexpectedEof { at: pos } }
+                let sub_byte: u8 = bytes[pos + 4u64]
+                if sub_byte == 0x02u8 {
+                    if ulen < 4u64 { fail BsonError.InvalidLength { len: blen, at: pos + 5u64 } }
+                    let inner: i32 = std.bytes.load_u32_le(bytes, pos + 5u64).to_i32()
+                    if inner < 0i32 || inner.to_u64() + 4u64 != ulen {
+                        fail BsonError.InvalidLength { len: inner, at: pos + 5u64 }
+                    }
+                }
+                pos += 5u64 + ulen
+            },
+            .RegularExpression => {
+                let p_nul: u64 = std.bytes.find_byte(bytes, pos, eoo, 0u8)
+                if p_nul >= eoo { fail BsonError.MissingNullTerminator { at: eoo } }
+                if !std.bytes.is_valid_utf8_range(bytes, pos, p_nul) {
+                    fail BsonError.InvalidUtf8 { at: pos }
+                }
+                let o_start: u64 = p_nul + 1u64
+                let o_nul: u64 = std.bytes.find_byte(bytes, o_start, eoo, 0u8)
+                if o_nul >= eoo { fail BsonError.MissingNullTerminator { at: eoo } }
+                if !std.bytes.is_valid_utf8_range(bytes, o_start, o_nul) {
+                    fail BsonError.InvalidUtf8 { at: o_start }
+                }
+                pos = o_nul + 1u64
+            },
+            .DbPointer => {
+                if eoo - pos < 4u64 { fail BsonError.UnexpectedEof { at: pos } }
+                let slen: i32 = std.bytes.load_u32_le(bytes, pos).to_i32()
+                if slen < 1i32 { fail BsonError.InvalidLength { len: slen, at: pos } }
+                let ulen: u64 = slen.to_u64()
+                if eoo - pos < 4u64 + ulen + 12u64 { fail BsonError.UnexpectedEof { at: pos } }
+                let s_start: u64 = pos + 4u64
+                let s_end: u64 = s_start + ulen - 1u64
+                if bytes[s_end] != 0u8 { fail BsonError.MissingNullTerminator { at: s_end } }
+                if !std.bytes.is_valid_utf8_range(bytes, s_start, s_end) {
+                    fail BsonError.InvalidUtf8 { at: s_start }
+                }
+                pos = s_end + 1u64 + 12u64
+            },
+            .JavaScriptCodeWithScope => {
+                if eoo - pos < MIN_CODE_WITH_SCOPE_SIZE { fail BsonError.UnexpectedEof { at: pos } }
+                let total_i: i32 = std.bytes.load_u32_le(bytes, pos).to_i32()
+                if total_i < MIN_CODE_WITH_SCOPE_SIZE.to_i32() {
+                    fail BsonError.InvalidLength { len: total_i, at: pos }
+                }
+                let total: u64 = total_i.to_u64()
+                if eoo - pos < total { fail BsonError.UnexpectedEof { at: pos } }
+                let cws_end: u64 = pos + total
+                let c_pos: u64 = pos + 4u64
+                let slen: i32 = std.bytes.load_u32_le(bytes, c_pos).to_i32()
+                if slen < 1i32 { fail BsonError.InvalidLength { len: slen, at: c_pos } }
+                let ulen: u64 = slen.to_u64()
+                if cws_end - c_pos < 4u64 + ulen + MIN_BSON_DOCUMENT_SIZE {
+                    fail BsonError.UnexpectedEof { at: c_pos }
+                }
+                let s_start: u64 = c_pos + 4u64
+                let s_end: u64 = s_start + ulen - 1u64
+                if bytes[s_end] != 0u8 { fail BsonError.MissingNullTerminator { at: s_end } }
+                if !std.bytes.is_valid_utf8_range(bytes, s_start, s_end) {
+                    fail BsonError.InvalidUtf8 { at: s_start }
+                }
+                let scope_start: u64 = s_end + 1u64
+                validate_raw_doc_depth(bytes, scope_start, cws_end, false, depth + 1u64, opts)?
+                pos = cws_end
+            },
+        }
+        idx += 1u64
+    }
+    if pos != eoo {
+        fail BsonError.InvalidDocumentSize { size: declared, available: doc_len }
+    }
+}
+
+/// Wrap `bytes` as a `RawDocument` AND validate the entire nested BSON tree upfront with
+/// zero heap allocations.
+pub fn RawDocument.from_bytes_validated(bytes: [u8], opts: DecodeOptions) -> RawDocument fails { BsonError } {
+    let raw: RawDocument = RawDocument.from_bytes(bytes)?
+    validate_raw_doc_depth(bytes, 0u64, bytes.len(), false, 0u64, opts)?
+    raw
+}
+
+/// Borrow the underlying BSON byte slice.
+@inline
+pub fn RawDocument.as_bytes(doc: RawDocument) -> [u8] {
+    doc.bytes
+}
+
+/// Byte length of the encoded BSON document (including 4-byte header and EOO byte).
+@inline
+pub fn RawDocument.len_bytes(doc: RawDocument) -> u64 {
+    doc.bytes.len()
+}
+
+/// True iff the document contains no elements (`len_bytes() == 5`).
+@inline
+pub fn RawDocument.is_empty(doc: RawDocument) -> bool {
+    doc.bytes.len() == MIN_BSON_DOCUMENT_SIZE
+}
+
+/// Return a zero-allocation `RawIter` over the elements of `doc`.
+@inline
+pub fn RawDocument.iter(doc: RawDocument) -> RawIter {
+    RawIter {
+        bytes: doc.bytes,
+        offset: 4u64,
+        terminator: doc.bytes.len() - 1u64,
+        valid: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RawIter — zero-allocation lazy element scanner
+// ---------------------------------------------------------------------------
+
+/// Advance `it` to the next `RawElement`, returning `.None` at EOO or failing on malformed bytes.
+/// Performs zero heap allocations.
+pub fn RawIter.next(mut it: RawIter) -> Option<RawElement> fails { BsonError } {
+    if !it.valid {
+        return .None
+    }
+    if it.offset > it.terminator || it.offset >= it.bytes.len() {
+        it.valid = false
+        fail BsonError.UnexpectedEof { at: it.offset }
+    }
+    if it.offset == it.terminator {
+        if it.bytes[it.offset] == 0u8 {
+            return .None
+        }
+        it.valid = false
+        fail BsonError.MissingNullTerminator { at: it.offset }
+    }
+
+    let tag_byte: u8 = it.bytes[it.offset]
+    let elem_type: ElementType = match ElementType.from_u8(tag_byte) {
+        .Some(t) => t,
+        .None => {
+            it.valid = false
+            fail BsonError.InvalidElementType { tag: tag_byte, at: it.offset }
+        },
+    }
+    let key_start: u64 = it.offset + 1u64
+    let key_end: u64 = std.bytes.find_byte(it.bytes, key_start, it.terminator, 0u8)
+    if key_end >= it.terminator {
+        it.valid = false
+        fail BsonError.MissingNullTerminator { at: it.terminator }
+    }
+    if !std.bytes.is_valid_utf8_range(it.bytes, key_start, key_end) {
+        it.valid = false
+        fail BsonError.InvalidUtf8 { at: key_start }
+    }
+
+    let val_start: u64 = key_end + 1u64
+    let rem: u64 = it.terminator - val_start
+    let val_size: u64 = match elem_type {
+        .Boolean => 1u64,
+        .Int32 => 4u64,
+        .Int64 | .Double | .DateTime | .Timestamp => 8u64,
+        .ObjectId => 12u64,
+        .Decimal128 => 16u64,
+        .Null | .Undefined | .MinKey | .MaxKey => 0u64,
+        .String | .Symbol | .JavaScriptCode => {
+            if rem < 4u64 { it.valid = false; fail BsonError.UnexpectedEof { at: val_start } }
+            let slen: i32 = std.bytes.load_u32_le(it.bytes, val_start).to_i32()
+            if slen < 1i32 { it.valid = false; fail BsonError.InvalidLength { len: slen, at: val_start } }
+            let total: u64 = 4u64 + slen.to_u64()
+            if total > rem { it.valid = false; fail BsonError.UnexpectedEof { at: val_start } }
+            if it.bytes[val_start + total - 1u64] != 0u8 {
+                it.valid = false
+                fail BsonError.MissingNullTerminator { at: val_start + total - 1u64 }
+            }
+            total
+        },
+        .EmbeddedDocument | .Array => {
+            if rem < MIN_BSON_DOCUMENT_SIZE { it.valid = false; fail BsonError.UnexpectedEof { at: val_start } }
+            let dlen: i32 = std.bytes.load_u32_le(it.bytes, val_start).to_i32()
+            if dlen < 5i32 { it.valid = false; fail BsonError.InvalidDocumentSize { size: dlen, available: rem } }
+            let ulen: u64 = dlen.to_u64()
+            if ulen > rem { it.valid = false; fail BsonError.UnexpectedEof { at: val_start } }
+            if it.bytes[val_start + ulen - 1u64] != 0u8 {
+                it.valid = false
+                fail BsonError.MissingNullTerminator { at: val_start + ulen - 1u64 }
+            }
+            ulen
+        },
+        .Binary => {
+            if rem < 5u64 { it.valid = false; fail BsonError.UnexpectedEof { at: val_start } }
+            let blen: i32 = std.bytes.load_u32_le(it.bytes, val_start).to_i32()
+            if blen < 0i32 { it.valid = false; fail BsonError.InvalidLength { len: blen, at: val_start } }
+            let total: u64 = 5u64 + blen.to_u64()
+            if total > rem { it.valid = false; fail BsonError.UnexpectedEof { at: val_start } }
+            total
+        },
+        .RegularExpression => {
+            let p_nul: u64 = std.bytes.find_byte(it.bytes, val_start, it.terminator, 0u8)
+            if p_nul >= it.terminator { it.valid = false; fail BsonError.MissingNullTerminator { at: it.terminator } }
+            let o_start: u64 = p_nul + 1u64
+            let o_nul: u64 = std.bytes.find_byte(it.bytes, o_start, it.terminator, 0u8)
+            if o_nul >= it.terminator { it.valid = false; fail BsonError.MissingNullTerminator { at: it.terminator } }
+            (o_nul + 1u64) - val_start
+        },
+        .DbPointer => {
+            if rem < 4u64 { it.valid = false; fail BsonError.UnexpectedEof { at: val_start } }
+            let slen: i32 = std.bytes.load_u32_le(it.bytes, val_start).to_i32()
+            if slen < 1i32 { it.valid = false; fail BsonError.InvalidLength { len: slen, at: val_start } }
+            let total: u64 = 4u64 + slen.to_u64() + 12u64
+            if total > rem { it.valid = false; fail BsonError.UnexpectedEof { at: val_start } }
+            if it.bytes[val_start + 4u64 + slen.to_u64() - 1u64] != 0u8 {
+                it.valid = false
+                fail BsonError.MissingNullTerminator { at: val_start + 4u64 + slen.to_u64() - 1u64 }
+            }
+            total
+        },
+        .JavaScriptCodeWithScope => {
+            if rem < MIN_CODE_WITH_SCOPE_SIZE { it.valid = false; fail BsonError.UnexpectedEof { at: val_start } }
+            let total_i: i32 = std.bytes.load_u32_le(it.bytes, val_start).to_i32()
+            if total_i < MIN_CODE_WITH_SCOPE_SIZE.to_i32() {
+                it.valid = false
+                fail BsonError.InvalidLength { len: total_i, at: val_start }
+            }
+            let total: u64 = total_i.to_u64()
+            if total > rem { it.valid = false; fail BsonError.UnexpectedEof { at: val_start } }
+            total
+        },
+    }
+
+    if val_size > rem {
+        it.valid = false
+        fail BsonError.UnexpectedEof { at: val_start }
+    }
+    let val_end: u64 = val_start + val_size
+    it.offset = val_end
+    .Some(RawElement { key_start, key_end, elem_type, val_start, val_end })
+}
+
+// ---------------------------------------------------------------------------
+// RawElement zero-copy extractors
+// ---------------------------------------------------------------------------
+
+/// Borrow the key bytes of `e` from the parent document slice (0 allocations).
+@inline
+pub fn RawElement.key_bytes(e: RawElement, bytes: [u8]) -> [u8] {
+    bytes[e.key_start..e.key_end]
+}
+
+/// True iff `e`'s key equals `key` (0 allocations).
+@inline
+pub fn RawElement.key_eq(e: RawElement, bytes: [u8], key: str) -> bool {
+    std.bytes.eq(bytes[e.key_start..e.key_end], key)
+}
+
+/// Borrow the raw value payload slice of `e` (0 allocations).
+@inline
+pub fn RawElement.val_bytes(e: RawElement, bytes: [u8]) -> [u8] {
+    bytes[e.val_start..e.val_end]
+}
+
+/// Decode `e` as an `i32` (0 allocations).
+pub fn RawElement.as_i32(e: RawElement, bytes: [u8]) -> i32 fails { BsonError } {
+    if !(e.elem_type is .Int32) { fail BsonError.TypeMismatch { expected: .Int32, found: e.elem_type } }
+    std.bytes.load_u32_le(bytes, e.val_start).to_i32()
+}
+
+/// Decode `e` as an `i64` (0 allocations).
+pub fn RawElement.as_i64(e: RawElement, bytes: [u8]) -> i64 fails { BsonError } {
+    if !(e.elem_type is .Int64) { fail BsonError.TypeMismatch { expected: .Int64, found: e.elem_type } }
+    std.bytes.load_u64_le(bytes, e.val_start).to_i64()
+}
+
+/// Decode `e` as an `f64` (0 allocations).
+pub fn RawElement.as_f64(e: RawElement, bytes: [u8]) -> f64 fails { BsonError } {
+    if !(e.elem_type is .Double) { fail BsonError.TypeMismatch { expected: .Double, found: e.elem_type } }
+    std.f64.from_bits(std.bytes.load_u64_le(bytes, e.val_start))
+}
+
+/// Decode `e` as a `bool` (0 allocations).
+pub fn RawElement.as_bool(e: RawElement, bytes: [u8]) -> bool fails { BsonError } {
+    if !(e.elem_type is .Boolean) { fail BsonError.TypeMismatch { expected: .Boolean, found: e.elem_type } }
+    let b: u8 = bytes[e.val_start]
+    if b > 1u8 { fail BsonError.InvalidBoolean { byte: b, at: e.val_start } }
+    b == 1u8
+}
+
+/// Decode `e` as a UTC DateTime in milliseconds (0 allocations).
+pub fn RawElement.as_datetime(e: RawElement, bytes: [u8]) -> i64 fails { BsonError } {
+    if !(e.elem_type is .DateTime) { fail BsonError.TypeMismatch { expected: .DateTime, found: e.elem_type } }
+    std.bytes.load_u64_le(bytes, e.val_start).to_i64()
+}
+
+/// Decode `e` as an `ObjectId` (0 allocations).
+pub fn RawElement.as_object_id(e: RawElement, bytes: [u8]) -> ObjectId fails { BsonError } {
+    if !(e.elem_type is .ObjectId) { fail BsonError.TypeMismatch { expected: .ObjectId, found: e.elem_type } }
+    ObjectId.from_slice(bytes[e.val_start..e.val_end])?
+}
+
+/// Decode `e` as a `Timestamp` (0 allocations).
+pub fn RawElement.as_timestamp(e: RawElement, bytes: [u8]) -> Timestamp fails { BsonError } {
+    if !(e.elem_type is .Timestamp) { fail BsonError.TypeMismatch { expected: .Timestamp, found: e.elem_type } }
+    let inc: u32 = std.bytes.load_u32_le(bytes, e.val_start)
+    let time: u32 = std.bytes.load_u32_le(bytes, e.val_start + 4u64)
+    Timestamp { time, increment: inc }
+}
+
+/// Decode `e` as a `Decimal128` (0 allocations).
+pub fn RawElement.as_decimal128(e: RawElement, bytes: [u8]) -> Decimal128 fails { BsonError } {
+    if !(e.elem_type is .Decimal128) { fail BsonError.TypeMismatch { expected: .Decimal128, found: e.elem_type } }
+    Decimal128.from_slice(bytes[e.val_start..e.val_end])?
+}
+
+/// Validate UTF-8 and borrow `e`'s string payload bytes (0 allocations).
+pub fn RawElement.as_str_bytes(e: RawElement, bytes: [u8]) -> [u8] fails { BsonError } {
+    if !(e.elem_type is .String) { fail BsonError.TypeMismatch { expected: .String, found: e.elem_type } }
+    let s_start: u64 = e.val_start + 4u64
+    let s_end: u64 = e.val_end - 1u64
+    if !std.bytes.is_valid_utf8_range(bytes, s_start, s_end) {
+        fail BsonError.InvalidUtf8 { at: s_start }
+    }
+    bytes[s_start..s_end]
+}
+
+/// Decode `e`'s string payload as an owned `str`.
+pub fn RawElement.as_str(e: RawElement, bytes: [u8]) -> str fails { BsonError } {
+    let sb: [u8] = e.as_str_bytes(bytes)?
+    try {
+        std.text.from_utf8_slice(sb)?
+    } catch {
+        std.Malformed { at } => fail BsonError.InvalidUtf8 { at: e.val_start + 4u64 + at },
+    }
+}
+
+/// Borrow `e` as a zero-copy `RawBinary` (validates `BinaryOld` inner length, 0 allocations).
+pub fn RawElement.as_binary(e: RawElement, bytes: [u8]) -> RawBinary fails { BsonError } {
+    if !(e.elem_type is .Binary) { fail BsonError.TypeMismatch { expected: .Binary, found: e.elem_type } }
+    let blen: u64 = e.val_end - (e.val_start + 5u64)
+    let subtype: BinarySubtype = BinarySubtype.from_u8(bytes[e.val_start + 4u64])
+    let data_start: u64 = e.val_start + 5u64
+    if subtype is .BinaryOld {
+        if blen < 4u64 { fail BsonError.InvalidLength { len: blen.to_i32(), at: data_start } }
+        let inner: i32 = std.bytes.load_u32_le(bytes, data_start).to_i32()
+        if inner < 0i32 || inner.to_u64() + 4u64 != blen {
+            fail BsonError.InvalidLength { len: inner, at: data_start }
+        }
+        RawBinary { subtype, bytes: bytes[data_start + 4u64..e.val_end] }
+    } else {
+        RawBinary { subtype, bytes: bytes[data_start..e.val_end] }
+    }
+}
+
+/// Borrow `e` as a zero-copy `RawDocument` (0 allocations).
+pub fn RawElement.as_document(e: RawElement, bytes: [u8]) -> RawDocument fails { BsonError } {
+    if !(e.elem_type is .EmbeddedDocument) {
+        fail BsonError.TypeMismatch { expected: .EmbeddedDocument, found: e.elem_type }
+    }
+    RawDocument.from_bytes(bytes[e.val_start..e.val_end])?
+}
+
+/// Borrow `e` as a zero-copy `RawArray` (0 allocations).
+pub fn RawElement.as_array(e: RawElement, bytes: [u8]) -> RawArray fails { BsonError } {
+    if !(e.elem_type is .Array) {
+        fail BsonError.TypeMismatch { expected: .Array, found: e.elem_type }
+    }
+    RawArray { doc: RawDocument.from_bytes(bytes[e.val_start..e.val_end])? }
+}
+
+/// Borrow `e` as a zero-copy `RawRegex` (validates UTF-8, 0 allocations).
+pub fn RawElement.as_regex(e: RawElement, bytes: [u8]) -> RawRegex fails { BsonError } {
+    if !(e.elem_type is .RegularExpression) {
+        fail BsonError.TypeMismatch { expected: .RegularExpression, found: e.elem_type }
+    }
+    let p_nul: u64 = std.bytes.find_byte(bytes, e.val_start, e.val_end, 0u8)
+    if p_nul >= e.val_end { fail BsonError.MissingNullTerminator { at: e.val_end } }
+    if !std.bytes.is_valid_utf8_range(bytes, e.val_start, p_nul) {
+        fail BsonError.InvalidUtf8 { at: e.val_start }
+    }
+    let o_start: u64 = p_nul + 1u64
+    let o_nul: u64 = std.bytes.find_byte(bytes, o_start, e.val_end, 0u8)
+    if o_nul >= e.val_end { fail BsonError.MissingNullTerminator { at: e.val_end } }
+    if !std.bytes.is_valid_utf8_range(bytes, o_start, o_nul) {
+        fail BsonError.InvalidUtf8 { at: o_start }
+    }
+    RawRegex { pattern: bytes[e.val_start..p_nul], options: bytes[o_start..o_nul] }
+}
+
+/// Borrow `e` as a zero-copy `RawCodeWithScope` (0 allocations).
+pub fn RawElement.as_code_with_scope(e: RawElement, bytes: [u8]) -> RawCodeWithScope fails { BsonError } {
+    if !(e.elem_type is .JavaScriptCodeWithScope) {
+        fail BsonError.TypeMismatch { expected: .JavaScriptCodeWithScope, found: e.elem_type }
+    }
+    let c_pos: u64 = e.val_start + 4u64
+    let slen: i32 = std.bytes.load_u32_le(bytes, c_pos).to_i32()
+    if slen < 1i32 { fail BsonError.InvalidLength { len: slen, at: c_pos } }
+    let ulen: u64 = slen.to_u64()
+    if e.val_end - c_pos < 4u64 + ulen + MIN_BSON_DOCUMENT_SIZE {
+        fail BsonError.UnexpectedEof { at: c_pos }
+    }
+    let s_start: u64 = c_pos + 4u64
+    let s_end: u64 = s_start + ulen - 1u64
+    if bytes[s_end] != 0u8 { fail BsonError.MissingNullTerminator { at: s_end } }
+    if !std.bytes.is_valid_utf8_range(bytes, s_start, s_end) {
+        fail BsonError.InvalidUtf8 { at: s_start }
+    }
+    let scope: RawDocument = RawDocument.from_bytes(bytes[s_end + 1u64..e.val_end])?
+    RawCodeWithScope { code: bytes[s_start..s_end], scope }
+}
+
+/// Borrow `e` as a zero-copy `RawDbPointer` (0 allocations).
+pub fn RawElement.as_db_pointer(e: RawElement, bytes: [u8]) -> RawDbPointer fails { BsonError } {
+    if !(e.elem_type is .DbPointer) {
+        fail BsonError.TypeMismatch { expected: .DbPointer, found: e.elem_type }
+    }
+    let s_start: u64 = e.val_start + 4u64
+    let id_start: u64 = e.val_end - 12u64
+    let s_end: u64 = id_start - 1u64
+    if !std.bytes.is_valid_utf8_range(bytes, s_start, s_end) {
+        fail BsonError.InvalidUtf8 { at: s_start }
+    }
+    let id: ObjectId = ObjectId.from_slice(bytes[id_start..e.val_end])?
+    RawDbPointer { ns: bytes[s_start..s_end], id }
+}
+
+// ---------------------------------------------------------------------------
+// RawDocument direct lookup API (0 heap allocations)
+// ---------------------------------------------------------------------------
+
+/// Find the first element with key `key` in `doc` in O(n) with zero heap allocations.
+pub fn RawDocument.get_raw(doc: RawDocument, key: str) -> Option<RawElement> fails { BsonError } {
+    let it: RawIter = doc.iter()
+    while true {
+        match it.next()? {
+            .None => return .None,
+            .Some(elem) => {
+                if elem.key_eq(doc.bytes, key) {
+                    return .Some(elem)
+                }
+            },
+        }
+    }
+    .None
+}
+
+/// Zero-allocation typed lookup for `i32`.
+pub fn RawDocument.get_i32(doc: RawDocument, key: str) -> Option<i32> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_i32(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation typed lookup for `i64`.
+pub fn RawDocument.get_i64(doc: RawDocument, key: str) -> Option<i64> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_i64(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation typed lookup for `f64`.
+pub fn RawDocument.get_f64(doc: RawDocument, key: str) -> Option<f64> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_f64(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation typed lookup for `bool`.
+pub fn RawDocument.get_bool(doc: RawDocument, key: str) -> Option<bool> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_bool(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation typed lookup for `ObjectId`.
+pub fn RawDocument.get_object_id(doc: RawDocument, key: str) -> Option<ObjectId> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_object_id(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation typed lookup for UTC DateTime milliseconds.
+pub fn RawDocument.get_datetime(doc: RawDocument, key: str) -> Option<i64> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_datetime(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation typed lookup for `Timestamp`.
+pub fn RawDocument.get_timestamp(doc: RawDocument, key: str) -> Option<Timestamp> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_timestamp(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation typed lookup for `Decimal128`.
+pub fn RawDocument.get_decimal128(doc: RawDocument, key: str) -> Option<Decimal128> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_decimal128(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation lookup for a validated UTF-8 string's raw byte slice.
+pub fn RawDocument.get_str_bytes(doc: RawDocument, key: str) -> Option<[u8]> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_str_bytes(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Typed lookup for an owned `str` field.
+pub fn RawDocument.get_str(doc: RawDocument, key: str) -> Option<str> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_str(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation lookup for a `RawBinary` field.
+pub fn RawDocument.get_binary(doc: RawDocument, key: str) -> Option<RawBinary> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_binary(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation lookup for an embedded `RawDocument`.
+pub fn RawDocument.get_document(doc: RawDocument, key: str) -> Option<RawDocument> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_document(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Zero-allocation lookup for an embedded `RawArray`.
+pub fn RawDocument.get_array(doc: RawDocument, key: str) -> Option<RawArray> fails { BsonError } {
+    match doc.get_raw(key)? {
+        .Some(e) => .Some(e.as_array(doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Materialize `doc` into an owned `Document` (validating all nested fields).
+pub fn RawDocument.to_document(doc: RawDocument) -> Document fails { BsonError } {
+    decode(doc.bytes)?
+}
+
+/// Materialize `doc` into an owned `Document` using custom `DecodeOptions`.
+pub fn RawDocument.to_document_with(doc: RawDocument, opts: DecodeOptions) -> Document fails { BsonError } {
+    decode_with(doc.bytes, opts)?
+}
+
+// ---------------------------------------------------------------------------
+// RawArray API (0 heap allocations)
+// ---------------------------------------------------------------------------
+
+/// Wrap a `[u8]` slice as a `RawArray` (validates BSON envelope in O(1) with 0 allocations).
+@inline
+pub fn RawArray.from_bytes(bytes: [u8]) -> RawArray fails { BsonError } {
+    RawArray { doc: RawDocument.from_bytes(bytes)? }
+}
+
+/// Borrow the underlying BSON byte slice of `arr`.
+@inline
+pub fn RawArray.as_bytes(arr: RawArray) -> [u8] {
+    arr.doc.bytes
+}
+
+/// True iff `arr` has no elements.
+@inline
+pub fn RawArray.is_empty(arr: RawArray) -> bool {
+    arr.doc.is_empty()
+}
+
+/// Return a zero-allocation `RawIter` over the elements of `arr`.
+@inline
+pub fn RawArray.iter(arr: RawArray) -> RawIter {
+    arr.doc.iter()
+}
+
+/// Count the elements in `arr` with zero heap allocations.
+pub fn RawArray.count(arr: RawArray) -> u64 fails { BsonError } {
+    let it: RawIter = arr.iter()
+    let n: u64 = 0u64
+    while true {
+        match it.next()? {
+            .None => return n,
+            .Some(_) => n += 1u64,
+        }
+    }
+    n
+}
+
+/// Fetch the `index`-th element of `arr` in O(index) with zero heap allocations.
+pub fn RawArray.get_raw(arr: RawArray, index: u64) -> Option<RawElement> fails { BsonError } {
+    let it: RawIter = arr.iter()
+    let i: u64 = 0u64
+    while true {
+        match it.next()? {
+            .None => return .None,
+            .Some(elem) => {
+                if i == index {
+                    return .Some(elem)
+                }
+                i += 1u64
+            },
+        }
+    }
+    .None
+}
+
+/// Zero-allocation typed array element accessors.
+pub fn RawArray.get_i32(arr: RawArray, index: u64) -> Option<i32> fails { BsonError } {
+    match arr.get_raw(index)? {
+        .Some(e) => .Some(e.as_i32(arr.doc.bytes)?),
+        .None => .None,
+    }
+}
+
+pub fn RawArray.get_i64(arr: RawArray, index: u64) -> Option<i64> fails { BsonError } {
+    match arr.get_raw(index)? {
+        .Some(e) => .Some(e.as_i64(arr.doc.bytes)?),
+        .None => .None,
+    }
+}
+
+pub fn RawArray.get_f64(arr: RawArray, index: u64) -> Option<f64> fails { BsonError } {
+    match arr.get_raw(index)? {
+        .Some(e) => .Some(e.as_f64(arr.doc.bytes)?),
+        .None => .None,
+    }
+}
+
+pub fn RawArray.get_bool(arr: RawArray, index: u64) -> Option<bool> fails { BsonError } {
+    match arr.get_raw(index)? {
+        .Some(e) => .Some(e.as_bool(arr.doc.bytes)?),
+        .None => .None,
+    }
+}
+
+pub fn RawArray.get_str_bytes(arr: RawArray, index: u64) -> Option<[u8]> fails { BsonError } {
+    match arr.get_raw(index)? {
+        .Some(e) => .Some(e.as_str_bytes(arr.doc.bytes)?),
+        .None => .None,
+    }
+}
+
+pub fn RawArray.get_str(arr: RawArray, index: u64) -> Option<str> fails { BsonError } {
+    match arr.get_raw(index)? {
+        .Some(e) => .Some(e.as_str(arr.doc.bytes)?),
+        .None => .None,
+    }
+}
+
+pub fn RawArray.get_document(arr: RawArray, index: u64) -> Option<RawDocument> fails { BsonError } {
+    match arr.get_raw(index)? {
+        .Some(e) => .Some(e.as_document(arr.doc.bytes)?),
+        .None => .None,
+    }
+}
+
+pub fn RawArray.get_array(arr: RawArray, index: u64) -> Option<RawArray> fails { BsonError } {
+    match arr.get_raw(index)? {
+        .Some(e) => .Some(e.as_array(arr.doc.bytes)?),
+        .None => .None,
+    }
+}
+
+/// Materialize `arr` into an owned `Vec<Bson>`.
+pub fn RawArray.to_vec(arr: RawArray) -> Vec<Bson> fails { BsonError } {
+    decode_array_range(arr.doc.bytes, 0u64, arr.doc.bytes.len(), 0u64, DecodeOptions.default())?
+}

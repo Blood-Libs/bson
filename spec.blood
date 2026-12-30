@@ -1,0 +1,236 @@
+/// Constants and enums from the BSON 1.1 Specification (http://bsonspec.org/spec.html).
+namespace bson
+
+/// Minimum valid BSON document size in bytes: 4-byte i32 length prefix + 1-byte `0x00` EOO.
+pub const MIN_BSON_DOCUMENT_SIZE: u64 = 5
+
+/// Minimum valid BSON length-prefixed string size: 4-byte i32 length + 1-byte `0x00` terminator.
+pub const MIN_BSON_STRING_SIZE: u64 = 5
+
+/// Minimum valid BSON JavaScriptCodeWithScope size: 4-byte total length + 5-byte string + 5-byte scope doc.
+pub const MIN_CODE_WITH_SCOPE_SIZE: u64 = 14
+
+/// Default maximum BSON document size (16 MiB, MongoDB standard limit).
+pub const DEFAULT_MAX_DOC_SIZE: u64 = 16777216
+
+/// Default maximum BSON container nesting depth.
+pub const DEFAULT_MAX_DEPTH: u64 = 128
+
+/// All 21 BSON 1.1 element type tags (`0x01..=0x13`, `0xFF`, `0x7F`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ElementType {
+    /// `0x01` — 64-bit IEEE 754 binary floating point.
+    Double,
+    /// `0x02` — UTF-8 string (int32 length + bytes + NUL).
+    String,
+    /// `0x03` — Embedded BSON document.
+    EmbeddedDocument,
+    /// `0x04` — BSON array (document with `"0"`, `"1"`, ... keys).
+    Array,
+    /// `0x05` — Binary data with subtype byte.
+    Binary,
+    /// `0x06` — Undefined (deprecated).
+    Undefined,
+    /// `0x07` — 12-byte ObjectId.
+    ObjectId,
+    /// `0x08` — Boolean (`0x00` or `0x01`).
+    Boolean,
+    /// `0x09` — UTC datetime (int64 milliseconds since Unix epoch).
+    DateTime,
+    /// `0x0A` — Null value.
+    Null,
+    /// `0x0B` — Regular expression (pattern CString + sorted options CString).
+    RegularExpression,
+    /// `0x0C` — DBPointer (deprecated: namespace string + 12-byte ObjectId).
+    DbPointer,
+    /// `0x0D` — JavaScript code string.
+    JavaScriptCode,
+    /// `0x0E` — Symbol string (deprecated).
+    Symbol,
+    /// `0x0F` — JavaScript code with scope document.
+    JavaScriptCodeWithScope,
+    /// `0x10` — 32-bit signed integer.
+    Int32,
+    /// `0x11` — MongoDB internal Timestamp (`increment: u32` then `time: u32` LE).
+    Timestamp,
+    /// `0x12` — 64-bit signed integer.
+    Int64,
+    /// `0x13` — 128-bit IEEE 754-2008 BID128 decimal floating point.
+    Decimal128,
+    /// `0xFF` — Minimum key.
+    MinKey,
+    /// `0x7F` — Maximum key.
+    MaxKey,
+}
+
+/// Convert a wire tag byte into an `ElementType`, returning `.None` for unknown tags.
+@inline
+pub fn ElementType.from_u8(tag: u8) -> Option<ElementType> {
+    match tag {
+        0x01u8 => .Some(.Double),
+        0x02u8 => .Some(.String),
+        0x03u8 => .Some(.EmbeddedDocument),
+        0x04u8 => .Some(.Array),
+        0x05u8 => .Some(.Binary),
+        0x06u8 => .Some(.Undefined),
+        0x07u8 => .Some(.ObjectId),
+        0x08u8 => .Some(.Boolean),
+        0x09u8 => .Some(.DateTime),
+        0x0Au8 => .Some(.Null),
+        0x0Bu8 => .Some(.RegularExpression),
+        0x0Cu8 => .Some(.DbPointer),
+        0x0Du8 => .Some(.JavaScriptCode),
+        0x0Eu8 => .Some(.Symbol),
+        0x0Fu8 => .Some(.JavaScriptCodeWithScope),
+        0x10u8 => .Some(.Int32),
+        0x11u8 => .Some(.Timestamp),
+        0x12u8 => .Some(.Int64),
+        0x13u8 => .Some(.Decimal128),
+        0xFFu8 => .Some(.MinKey),
+        0x7Fu8 => .Some(.MaxKey),
+        _ => .None,
+    }
+}
+
+/// Return the BSON 1.1 wire tag byte for `t`.
+@inline
+pub fn ElementType.to_u8(t: ElementType) -> u8 {
+    match t {
+        .Double => 0x01u8,
+        .String => 0x02u8,
+        .EmbeddedDocument => 0x03u8,
+        .Array => 0x04u8,
+        .Binary => 0x05u8,
+        .Undefined => 0x06u8,
+        .ObjectId => 0x07u8,
+        .Boolean => 0x08u8,
+        .DateTime => 0x09u8,
+        .Null => 0x0Au8,
+        .RegularExpression => 0x0Bu8,
+        .DbPointer => 0x0Cu8,
+        .JavaScriptCode => 0x0Du8,
+        .Symbol => 0x0Eu8,
+        .JavaScriptCodeWithScope => 0x0Fu8,
+        .Int32 => 0x10u8,
+        .Timestamp => 0x11u8,
+        .Int64 => 0x12u8,
+        .Decimal128 => 0x13u8,
+        .MinKey => 0xFFu8,
+        .MaxKey => 0x7Fu8,
+    }
+}
+
+/// Return a human-readable BSON type name for `t`.
+pub fn ElementType.name(t: ElementType) -> str {
+    match t {
+        .Double => "double",
+        .String => "string",
+        .EmbeddedDocument => "document",
+        .Array => "array",
+        .Binary => "binary",
+        .Undefined => "undefined",
+        .ObjectId => "object ID",
+        .Boolean => "boolean",
+        .DateTime => "datetime",
+        .Null => "null",
+        .RegularExpression => "regular expression",
+        .DbPointer => "DB pointer",
+        .JavaScriptCode => "javascript code",
+        .Symbol => "symbol",
+        .JavaScriptCodeWithScope => "javascript code with scope",
+        .Int32 => "int32",
+        .Timestamp => "timestamp",
+        .Int64 => "int64",
+        .Decimal128 => "decimal128",
+        .MinKey => "min key",
+        .MaxKey => "max key",
+    }
+}
+
+/// BSON Binary subtype tags (BSON 1.1 + Vector subtype `0x09` + user-defined `0x80..=0xFF`).
+@derive(Copy, Show)
+pub enum BinarySubtype {
+    /// `0x00` — Generic binary subtype.
+    Generic,
+    /// `0x01` — Function binary subtype.
+    Function,
+    /// `0x02` — Legacy Binary (Old), prefixed on the wire by an extra 4-byte inner length.
+    BinaryOld,
+    /// `0x03` — Legacy UUID (Old).
+    UuidOld,
+    /// `0x04` — Standard RFC 4122 UUID.
+    Uuid,
+    /// `0x05` — MD5 digest.
+    Md5,
+    /// `0x06` — Encrypted BSON value (CSFLE / Queryable Encryption).
+    Encrypted,
+    /// `0x07` — Compressed BSON column.
+    Column,
+    /// `0x08` — Sensitive binary data.
+    Sensitive,
+    /// `0x09` — BSON Binary Vector (INT8 / FLOAT32 / PACKED_BIT).
+    Vector,
+    /// `0x0A..=0x7F` — Reserved MongoDB subtype byte.
+    Reserved(u8),
+    /// `0x80..=0xFF` — User-defined subtype byte.
+    UserDefined(u8),
+}
+
+/// Decode a wire byte into its canonical `BinarySubtype`.
+@inline
+pub fn BinarySubtype.from_u8(b: u8) -> BinarySubtype {
+    match b {
+        0x00u8 => .Generic,
+        0x01u8 => .Function,
+        0x02u8 => .BinaryOld,
+        0x03u8 => .UuidOld,
+        0x04u8 => .Uuid,
+        0x05u8 => .Md5,
+        0x06u8 => .Encrypted,
+        0x07u8 => .Column,
+        0x08u8 => .Sensitive,
+        0x09u8 => .Vector,
+        x if x < 0x80u8 => .Reserved(x),
+        x => .UserDefined(x),
+    }
+}
+
+/// Return the wire byte for `s`.
+@inline
+pub fn BinarySubtype.to_u8(s: BinarySubtype) -> u8 {
+    match s {
+        .Generic => 0x00u8,
+        .Function => 0x01u8,
+        .BinaryOld => 0x02u8,
+        .UuidOld => 0x03u8,
+        .Uuid => 0x04u8,
+        .Md5 => 0x05u8,
+        .Encrypted => 0x06u8,
+        .Column => 0x07u8,
+        .Sensitive => 0x08u8,
+        .Vector => 0x09u8,
+        .Reserved(x) => x,
+        .UserDefined(x) => x,
+    }
+}
+
+impl std.Eq for BinarySubtype {
+    fn eq(a: Self, b: Self) -> bool {
+        a.to_u8() == b.to_u8()
+    }
+}
+
+impl std.Ord for BinarySubtype {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        std.Ord.cmp(a.to_u8(), b.to_u8())
+    }
+    fn unordered(_v: Self) -> bool {
+        false
+    }
+}
+
+impl std.Hash for BinarySubtype {
+    fn hash(v: Self) -> u64 {
+        v.to_u8().to_u64()
+    }
+}

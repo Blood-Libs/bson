@@ -1,0 +1,578 @@
+/// Core BSON 1.1 data model: `Bson`, `Document`, `Binary`, `Regex`, and `DbPointer`.
+namespace bson
+
+/// BSON binary payload (`0x05`) with its `BinarySubtype` and raw bytes.
+@derive(Eq, Show)
+pub struct Binary {
+    pub subtype: BinarySubtype,
+    pub bytes: Vec<u8>,
+}
+
+/// Construct a `Binary` value with explicit subtype and owned byte vector.
+@inline
+pub fn Binary.new(subtype: BinarySubtype, move bytes: Vec<u8>) -> Binary {
+    Binary { subtype, bytes: move bytes }
+}
+
+/// Construct a `Binary` value with subtype `BinarySubtype.Generic` (`0x00`).
+@inline
+pub fn Binary.generic(move bytes: Vec<u8>) -> Binary {
+    Binary { subtype: .Generic, bytes: move bytes }
+}
+
+/// Decode a standard Base64 string into a `Binary` with the given `subtype`.
+pub fn Binary.from_base64(input: str, subtype: BinarySubtype) -> Binary fails { BsonError } {
+    let bytes: Vec<u8> = try {
+        std.enc.base64_decode_vec(input, .Standard)?
+    } catch {
+        std.Malformed { at } => fail BsonError.InvalidBase64 { at },
+    }
+    Binary { subtype, bytes: move bytes }
+}
+
+/// Encode `b`'s bytes as standard RFC 4648 Base64 (with `=` padding).
+pub fn Binary.to_base64(b: Binary) -> str {
+    std.enc.base64_str(b.bytes.view_of(), .Standard)
+}
+
+/// Parse an RFC 4122 hyphenated UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`)
+/// into a `Binary` with subtype `BinarySubtype.Uuid` (`0x04`).
+pub fn Binary.from_uuid_str(s: str) -> Binary fails { BsonError } {
+    let raw: [u8] = s
+    if raw.len() != 36u64 {
+        fail BsonError.InvalidUuid { at: raw.len() }
+    }
+    if raw[8] != '-' || raw[13] != '-' || raw[18] != '-' || raw[23] != '-' {
+        fail BsonError.InvalidUuid { at: 8u64 }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    let i: u64 = 0u64
+    while i < 36u64 {
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            i += 1u64
+            continue
+        }
+        let hi: u8 = std.enc.HEX_VALUES[raw[i].to_u64()]
+        if hi >= 16u8 { fail BsonError.InvalidUuid { at: i } }
+        let lo: u8 = std.enc.HEX_VALUES[raw[i + 1u64].to_u64()]
+        if lo >= 16u8 { fail BsonError.InvalidUuid { at: i + 1u64 } }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    Binary { subtype: .Uuid, bytes: move out }
+}
+
+/// BSON regular expression (`0x0B`): pattern and alphabetically sorted options (both CStrings without NUL).
+@derive(Eq)
+pub struct Regex {
+    pub pattern: str,
+    pub options: str,
+}
+
+/// Sort the UTF-8 characters / ASCII bytes of a BSON regex options string alphabetically.
+pub fn sort_regex_options(options: str) -> str {
+    let raw: [u8] = options
+    let n: u64 = raw.len()
+    if n <= 1u64 {
+        return options.clone()
+    }
+    // Check if pure ASCII (the overwhelming fast path for regex flags like "imsuxl").
+    let ascii: bool = for i in 0u64..n {
+        if raw[i] >= 128u8 {
+            break false
+        }
+    } else {
+        true
+    }
+    if ascii {
+        let sorted: Vec<u8> = Vec.with_capacity<u8>(n)
+        for i in 0u64..n {
+            sorted.push(raw[i])
+        }
+        sorted.sort()
+        return std.text.from_utf8(sorted) ?? options.clone()
+    }
+    // Unicode fallback: sort Unicode scalar values and re-encode UTF-8.
+    let cps: Vec<u32> = Vec.new<u32>()
+    for cp: u32 in options.chars() {
+        cps.push(cp)
+    }
+    cps.sort()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let tmp: [u8; 4] = [0u8; 4]
+    for cp in cps {
+        let w: u64 = std.bytes.encode_utf8_at(mut tmp, 0u64, cp) ?? 0u64
+        if w > 0u64 {
+            out.push_bytes(tmp[0..w])
+        }
+    }
+    out.to_str() ?? options.clone()
+}
+
+/// Construct a validated `Regex`: rejects embedded NUL bytes in `pattern` or `options`
+/// and sorts `options` alphabetically per BSON 1.1.
+pub fn Regex.new(pattern: str, options: str) -> Regex fails { BsonError } {
+    let pb: [u8] = pattern
+    let pnul: u64 = std.bytes.find_byte(pb, 0u64, pb.len(), 0u8)
+    if pnul < pb.len() {
+        fail BsonError.EmbeddedNull { at: pnul }
+    }
+    let ob: [u8] = options
+    let onul: u64 = std.bytes.find_byte(ob, 0u64, ob.len(), 0u8)
+    if onul < ob.len() {
+        fail BsonError.EmbeddedNull { at: onul }
+    }
+    Regex { pattern: pattern.clone(), options: sort_regex_options(options) }
+}
+
+impl std.Show for Regex {
+    fn show(v: Self, mut s: str) {
+        s.push("/${v.pattern}/${v.options}")
+    }
+}
+
+/// Deprecated BSON DBPointer (`0x0C`): collection namespace string + 12-byte `ObjectId`.
+@derive(Eq)
+pub struct DbPointer {
+    pub ns: str,
+    pub id: ObjectId,
+}
+
+/// Construct a `DbPointer`.
+@inline
+pub fn DbPointer.new(move ns: str, id: ObjectId) -> DbPointer {
+    DbPointer { ns: move ns, id }
+}
+
+impl std.Show for DbPointer {
+    fn show(v: Self, mut s: str) {
+        s.push("DbPointer(${v.ns}, ${v.id})")
+    }
+}
+
+/// An ordered BSON document preserving insertion order across inserts, updates, and removals.
+pub struct Document {
+    priv entries: std.OrderedMap<str, Bson>,
+}
+
+/// All 21 BSON 1.1 value variants.
+pub enum Bson {
+    /// `0x01` — 64-bit IEEE 754 floating point.
+    Double(f64),
+    /// `0x02` — UTF-8 string.
+    String(str),
+    /// `0x03` — Embedded ordered document.
+    Document(Document),
+    /// `0x04` — Array of BSON values.
+    Array(Vec<Bson>),
+    /// `0x05` — Binary data with subtype.
+    Binary(Binary),
+    /// `0x06` — Undefined (deprecated).
+    Undefined,
+    /// `0x07` — 12-byte ObjectId.
+    ObjectId(ObjectId),
+    /// `0x08` — Boolean.
+    Boolean(bool),
+    /// `0x09` — UTC DateTime (milliseconds since Unix epoch).
+    DateTime(i64),
+    /// `0x0A` — Null.
+    Null,
+    /// `0x0B` — Regular expression.
+    RegularExpression(Regex),
+    /// `0x0C` — DBPointer (deprecated).
+    DbPointer(DbPointer),
+    /// `0x0D` — JavaScript code string.
+    JavaScriptCode(str),
+    /// `0x0E` — Symbol (deprecated).
+    Symbol(str),
+    /// `0x0F` — JavaScript code with scope document.
+    JavaScriptCodeWithScope(str, Document),
+    /// `0x10` — 32-bit signed integer.
+    Int32(i32),
+    /// `0x11` — MongoDB internal Timestamp.
+    Timestamp(Timestamp),
+    /// `0x12` — 64-bit signed integer.
+    Int64(i64),
+    /// `0x13` — 128-bit IEEE 754-2008 BID128 decimal floating point.
+    Decimal128(Decimal128),
+    /// `0xFF` — MinKey.
+    MinKey,
+    /// `0x7F` — MaxKey.
+    MaxKey,
+}
+
+impl std.Default for Document {
+    fn default() -> Self {
+        Document.new()
+    }
+}
+
+impl std.Default for Bson {
+    fn default() -> Self {
+        .Null
+    }
+}
+
+/// Bit-exact BSON equality (matching `bson-rust`: `Double` compares raw IEEE 754 bits, so `-0.0 != 0.0`
+/// and identical NaN bit patterns compare equal).
+impl std.Eq for Bson {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a, b) {
+            (.Double(x), .Double(y)) => x.to_bits() == y.to_bits(),
+            (.String(x), .String(y)) => x == y,
+            (.Document(x), .Document(y)) => x == y,
+            (.Array(x), .Array(y)) => {
+                if x.len() != y.len() { return false }
+                for i in 0u64..x.len() {
+                    if x[i] != y[i] { return false }
+                }
+                true
+            },
+            (.Binary(x), .Binary(y)) => x == y,
+            (.Undefined, .Undefined) => true,
+            (.ObjectId(x), .ObjectId(y)) => x == y,
+            (.Boolean(x), .Boolean(y)) => x == y,
+            (.DateTime(x), .DateTime(y)) => x == y,
+            (.Null, .Null) => true,
+            (.RegularExpression(x), .RegularExpression(y)) => x == y,
+            (.DbPointer(x), .DbPointer(y)) => x == y,
+            (.JavaScriptCode(x), .JavaScriptCode(y)) => x == y,
+            (.Symbol(x), .Symbol(y)) => x == y,
+            (.JavaScriptCodeWithScope(c1, s1), .JavaScriptCodeWithScope(c2, s2)) => c1 == c2 && s1 == s2,
+            (.Int32(x), .Int32(y)) => x == y,
+            (.Timestamp(x), .Timestamp(y)) => x == y,
+            (.Int64(x), .Int64(y)) => x == y,
+            (.Decimal128(x), .Decimal128(y)) => x == y,
+            (.MinKey, .MinKey) => true,
+            (.MaxKey, .MaxKey) => true,
+            _ => false,
+        }
+    }
+}
+
+impl std.Eq for Document {
+    fn eq(a: Self, b: Self) -> bool {
+        a.entries == b.entries
+    }
+}
+
+impl std.Show for Bson {
+    fn show(v: Self, mut s: str) {
+        s.push(to_relaxed_extjson(v))
+    }
+}
+
+impl std.Show for Document {
+    fn show(d: Self, mut s: str) {
+        s.push(d.to_relaxed_extjson())
+    }
+}
+
+/// Return the `ElementType` tag corresponding to `v`.
+@inline
+pub fn Bson.element_type(v: Bson) -> ElementType {
+    match v {
+        .Double(_) => .Double,
+        .String(_) => .String,
+        .Document(_) => .EmbeddedDocument,
+        .Array(_) => .Array,
+        .Binary(_) => .Binary,
+        .Undefined => .Undefined,
+        .ObjectId(_) => .ObjectId,
+        .Boolean(_) => .Boolean,
+        .DateTime(_) => .DateTime,
+        .Null => .Null,
+        .RegularExpression(_) => .RegularExpression,
+        .DbPointer(_) => .DbPointer,
+        .JavaScriptCode(_) => .JavaScriptCode,
+        .Symbol(_) => .Symbol,
+        .JavaScriptCodeWithScope(_, _) => .JavaScriptCodeWithScope,
+        .Int32(_) => .Int32,
+        .Timestamp(_) => .Timestamp,
+        .Int64(_) => .Int64,
+        .Decimal128(_) => .Decimal128,
+        .MinKey => .MinKey,
+        .MaxKey => .MaxKey,
+    }
+}
+
+@inline pub fn Bson.as_f64(v: Bson) -> Option<f64> { if v is .Double(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_str(v: Bson) -> Option<view str> { if v is .String(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_document(v: Bson) -> Option<view Document> { if v is .Document(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_array(v: Bson) -> Option<view Vec<Bson>> { if v is .Array(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_binary(v: Bson) -> Option<view Binary> { if v is .Binary(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_object_id(v: Bson) -> Option<ObjectId> { if v is .ObjectId(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_bool(v: Bson) -> Option<bool> { if v is .Boolean(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_datetime(v: Bson) -> Option<i64> { if v is .DateTime(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_regex(v: Bson) -> Option<view Regex> { if v is .RegularExpression(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_db_pointer(v: Bson) -> Option<view DbPointer> { if v is .DbPointer(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_javascript_code(v: Bson) -> Option<view str> { if v is .JavaScriptCode(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_symbol(v: Bson) -> Option<view str> { if v is .Symbol(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_i32(v: Bson) -> Option<i32> { if v is .Int32(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_timestamp(v: Bson) -> Option<Timestamp> { if v is .Timestamp(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_i64(v: Bson) -> Option<i64> { if v is .Int64(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.as_decimal128(v: Bson) -> Option<Decimal128> { if v is .Decimal128(x) { .Some(x) } else { .None } }
+@inline pub fn Bson.is_null(v: Bson) -> bool { v is .Null }
+@inline pub fn Bson.is_undefined(v: Bson) -> bool { v is .Undefined }
+@inline pub fn Bson.is_min_key(v: Bson) -> bool { v is .MinKey }
+@inline pub fn Bson.is_max_key(v: Bson) -> bool { v is .MaxKey }
+
+// ---------------------------------------------------------------------------
+// Document API
+// ---------------------------------------------------------------------------
+
+/// Create an empty `Document` (zero heap allocation until the first insert).
+@inline
+pub fn Document.new() -> Document {
+    Document { entries: std.OrderedMap.new<str, Bson>() }
+}
+
+/// Create an empty `Document` with pre-allocated slot capacity for `cap` entries.
+@inline
+pub fn Document.with_capacity(cap: u64) -> Document {
+    Document { entries: std.OrderedMap.with_capacity<str, Bson>(cap) }
+}
+
+/// Number of key-value fields in `d`.
+@inline
+pub fn Document.len(d: Document) -> u64 {
+    d.entries.len()
+}
+
+/// True iff `d` has no fields.
+@inline
+pub fn Document.is_empty(d: Document) -> bool {
+    d.entries.is_empty()
+}
+
+/// True iff `d` contains a field named `key`.
+@inline
+pub fn Document.contains_key(d: Document, key: str) -> bool {
+    d.entries.contains(key)
+}
+
+/// Insert `key -> value` into `d`. A new key is appended last; an existing key is overwritten
+/// in place while preserving its original insertion position.
+@inline
+pub fn Document.insert(mut d: Document, move key: str, move value: Bson) {
+    d.entries.insert(move key, move value)
+}
+
+/// Insert or replace `key -> value`, returning the previous value if `key` was already present.
+@inline
+pub fn Document.replace(mut d: Document, move key: str, move value: Bson) -> Option<Bson> {
+    d.entries.replace(move key, move value)
+}
+
+/// Remove `key` from `d`, preserving insertion order of remaining entries.
+@inline
+pub fn Document.remove(mut d: Document, key: str) -> Option<Bson> {
+    d.entries.remove(key)
+}
+
+/// Remove all entries from `d`, keeping its allocated storage.
+@inline
+pub fn Document.clear(mut d: Document) {
+    d.entries.clear()
+}
+
+/// Borrow a zero-copy `view Bson` for `key`, or `.None` if absent.
+@inline
+pub fn Document.get(d: Document, key: str) -> Option<view Bson> {
+    d.entries.get_view(key)
+}
+
+/// Return a cloned `Bson` value for `key`, or `.None` if absent.
+@inline
+pub fn Document.get_cloned(d: Document, key: str) -> Option<Bson> {
+    d.entries.get_cloned(key)
+}
+
+/// Borrow the string value at `key`, or `.None` if absent or not `Bson.String`.
+@inline
+pub fn Document.get_str(d: Document, key: str) -> Option<view str> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+/// Read an `i32` value at `key`, or `.None` if absent or not `Bson.Int32`.
+@inline
+pub fn Document.get_i32(d: Document, key: str) -> Option<i32> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_i32(),
+        .None => .None,
+    }
+}
+
+/// Read an `i64` value at `key`, or `.None` if absent or not `Bson.Int64`.
+@inline
+pub fn Document.get_i64(d: Document, key: str) -> Option<i64> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+/// Read an `f64` value at `key`, or `.None` if absent or not `Bson.Double`.
+@inline
+pub fn Document.get_f64(d: Document, key: str) -> Option<f64> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_f64(),
+        .None => .None,
+    }
+}
+
+/// Read a `bool` value at `key`, or `.None` if absent or not `Bson.Boolean`.
+@inline
+pub fn Document.get_bool(d: Document, key: str) -> Option<bool> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_bool(),
+        .None => .None,
+    }
+}
+
+/// Borrow the embedded `Document` at `key`, or `.None` if absent or not `Bson.Document`.
+@inline
+pub fn Document.get_document(d: Document, key: str) -> Option<view Document> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_document(),
+        .None => .None,
+    }
+}
+
+/// Borrow the `Vec<Bson>` array at `key`, or `.None` if absent or not `Bson.Array`.
+@inline
+pub fn Document.get_array(d: Document, key: str) -> Option<view Vec<Bson>> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_array(),
+        .None => .None,
+    }
+}
+
+/// Read an `ObjectId` value at `key`, or `.None` if absent or not `Bson.ObjectId`.
+@inline
+pub fn Document.get_object_id(d: Document, key: str) -> Option<ObjectId> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_object_id(),
+        .None => .None,
+    }
+}
+
+/// Read a UTC DateTime (milliseconds since Unix epoch) at `key`, or `.None` if absent or not `Bson.DateTime`.
+@inline
+pub fn Document.get_datetime(d: Document, key: str) -> Option<i64> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_datetime(),
+        .None => .None,
+    }
+}
+
+/// Borrow the `Binary` value at `key`, or `.None` if absent or not `Bson.Binary`.
+@inline
+pub fn Document.get_binary(d: Document, key: str) -> Option<view Binary> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_binary(),
+        .None => .None,
+    }
+}
+
+/// Read a `Decimal128` value at `key`, or `.None` if absent or not `Bson.Decimal128`.
+@inline
+pub fn Document.get_decimal128(d: Document, key: str) -> Option<Decimal128> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_decimal128(),
+        .None => .None,
+    }
+}
+
+/// Read a `Timestamp` value at `key`, or `.None` if absent or not `Bson.Timestamp`.
+@inline
+pub fn Document.get_timestamp(d: Document, key: str) -> Option<Timestamp> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_timestamp(),
+        .None => .None,
+    }
+}
+
+/// Borrow the `Regex` value at `key`, or `.None` if absent or not `Bson.RegularExpression`.
+@inline
+pub fn Document.get_regex(d: Document, key: str) -> Option<view Regex> {
+    match d.entries.get_view(key) {
+        .Some(v) => v.as_regex(),
+        .None => .None,
+    }
+}
+
+/// True iff `key` is present and holds `Bson.Null`.
+@inline
+pub fn Document.is_null(d: Document, key: str) -> bool {
+    match d.entries.get_view(key) {
+        .Some(v) => v.is_null(),
+        .None => false,
+    }
+}
+
+/// Borrow the key at insertion position `index`.
+@inline
+pub fn Document.key_view_at(d: Document, index: u64) -> Option<view str> {
+    d.entries.key_view_at(index)
+}
+
+/// Borrow the value at insertion position `index`.
+@inline
+pub fn Document.value_view_at(d: Document, index: u64) -> Option<view Bson> {
+    d.entries.value_view_at(index)
+}
+
+/// Return a cloned list of keys in insertion order.
+@inline
+pub fn Document.keys(d: Document) -> Vec<str> {
+    d.entries.keys()
+}
+
+/// Visit each `(key, value)` entry in insertion order.
+pub fn Document.for_each(d: Document, f: (str, Bson) -> () fails E) fails E {
+    d.entries.for_each(f)?
+}
+
+/// Encode `d` to BSON 1.1 bytes with default options.
+pub fn Document.to_bytes(d: Document) -> Vec<u8> fails { BsonError } {
+    encode(d)?
+}
+
+/// Encode `d` to BSON 1.1 bytes with custom `EncodeOptions`.
+pub fn Document.to_bytes_with(d: Document, opts: EncodeOptions) -> Vec<u8> fails { BsonError } {
+    encode_with(d, opts)?
+}
+
+/// Append the BSON 1.1 binary representation of `d` directly into `out`.
+pub fn Document.encode_into(d: Document, mut out: Vec<u8>) fails { BsonError } {
+    encode_into(d, mut out)?
+}
+
+/// Decode a BSON 1.1 document from `bytes` with default options.
+pub fn Document.from_bytes(bytes: [u8]) -> Document fails { BsonError } {
+    decode(bytes)?
+}
+
+/// Decode a BSON 1.1 document from `bytes` with custom `DecodeOptions`.
+pub fn Document.from_bytes_with(bytes: [u8], opts: DecodeOptions) -> Document fails { BsonError } {
+    decode_with(bytes, opts)?
+}
+
+/// Serialize `d` as Canonical Extended JSON v2.
+pub fn Document.to_canonical_extjson(d: Document) -> str {
+    doc_to_canonical_extjson(d)
+}
+
+/// Serialize `d` as Relaxed Extended JSON v2.
+pub fn Document.to_relaxed_extjson(d: Document) -> str {
+    doc_to_relaxed_extjson(d)
+}
+
+/// Parse a top-level Extended JSON v2 object string into a `Document`.
+pub fn Document.from_extjson(json: str) -> Document fails { BsonError } {
+    document_from_extjson(json)?
+}

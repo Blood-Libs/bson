@@ -1,0 +1,648 @@
+/// MongoDB Extended JSON v2 serializer (Canonical & Relaxed) and parser.
+///
+/// Full support for `$oid`, `$numberInt`, `$numberLong`, `$numberDouble`, `$numberDecimal`,
+/// `$binary` (`base64` + `subType`), `$uuid`, `$date` (`$numberLong` & ISO-8601), `$timestamp`,
+/// `$regularExpression`, `$code` / `$scope`, `$symbol`, `$undefined`, `$minKey`, `$maxKey`,
+/// and `$dbPointer`.
+namespace bson
+
+// ---------------------------------------------------------------------------
+// Extended JSON v2 Serialization (Direct streaming into std.bytes.Bytes)
+// ---------------------------------------------------------------------------
+
+/// Format a finite `f64` for MongoDB Extended JSON v2:
+/// uses shortest round-trip decimal via `std.text.push_f64_shortest` (guarantees `.0` on
+/// integers like `1.0` and `-0.0`) and normalizes scientific exponent notation to `E+` / `E-`
+/// (e.g. `1.2345678921232E+18`).
+priv fn format_finite_double(x: f64) -> str {
+    let raw: str = ""
+    std.text.push_f64_shortest(mut raw, x)
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let e_idx: u64 = n
+    for i in 0u64..n {
+        if bytes[i] == 'e' || bytes[i] == 'E' {
+            e_idx = i
+            break
+        }
+    }
+    if e_idx == n {
+        return raw
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 2u64)
+    out.push_bytes(bytes[0..e_idx])
+    out.push_byte('E')
+    let exp_start: u64 = e_idx + 1u64
+    if exp_start < n && bytes[exp_start] != '+' && bytes[exp_start] != '-' {
+        out.push_byte('+')
+    }
+    out.push_bytes(bytes[exp_start..n])
+    out.to_str() ?? raw
+}
+
+/// Append a 2-digit lowercase hex representation of byte `b` to `out`.
+@inline
+priv fn push_hex_u8_lower(mut out: std.bytes.Bytes, b: u8) {
+    let v: u64 = b.to_u64()
+    out.push_byte(std.enc.hex_digit_lower(v >> 4u64))
+    out.push_byte(std.enc.hex_digit_lower(v & 15u64))
+}
+
+/// Append a `Document` as Extended JSON (`canonical == true` for Canonical, `false` for Relaxed).
+priv fn push_doc_extjson(mut out: std.bytes.Bytes, doc: Document, canonical: bool) {
+    out.push_byte('{')
+    let n: u64 = doc.len()
+    for i in 0u64..n {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let kopt: Option<view str> = doc.key_view_at(i)
+        let vopt: Option<view Bson> = doc.value_view_at(i)
+        match (kopt, vopt) {
+            (.Some(k), .Some(v)) => {
+                std.json.push_str(mut out, k)
+                out.push_byte(':')
+                push_bson_extjson(mut out, v, canonical)
+            },
+            _ => {},
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Append a `Bson` value as Extended JSON v2 into `out`.
+priv fn push_bson_extjson(mut out: std.bytes.Bytes, v: Bson, canonical: bool) {
+    match v {
+        .Double(f) => {
+            if f.is_nan() {
+                out.push_str("{\"$$numberDouble\":\"NaN\"}")
+            } else if f.is_infinite() {
+                if (f.to_bits() >> 63u64) != 0u64 {
+                    out.push_str("{\"$$numberDouble\":\"-Infinity\"}")
+                } else {
+                    out.push_str("{\"$$numberDouble\":\"Infinity\"}")
+                }
+            } else {
+                let s: str = format_finite_double(f)
+                if canonical {
+                    out.push_str("{\"$$numberDouble\":\"")
+                    out.push_str(s)
+                    out.push_str("\"}")
+                } else {
+                    out.push_str(s)
+                }
+            }
+        },
+        .String(s) => std.json.push_str(mut out, s),
+        .Document(d) => push_doc_extjson(mut out, d, canonical),
+        .Array(arr) => {
+            out.push_byte('[')
+            let n: u64 = arr.len()
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                if arr.get_view(i) is .Some(elem) {
+                    push_bson_extjson(mut out, elem, canonical)
+                }
+            }
+            out.push_byte(']')
+        },
+        .Binary(bin) => {
+            out.push_str("{\"$$binary\":{\"base64\":\"")
+            out.push_str(bin.to_base64())
+            out.push_str("\",\"subType\":\"")
+            push_hex_u8_lower(mut out, bin.subtype.to_u8())
+            out.push_str("\"}}")
+        },
+        .Undefined => out.push_str("{\"$$undefined\":true}"),
+        .ObjectId(oid) => {
+            out.push_str("{\"$$oid\":\"")
+            out.push_str(oid.to_hex())
+            out.push_str("\"}")
+        },
+        .Boolean(b) => out.push_str(if b { "true" } else { "false" }),
+        .DateTime(ms) => {
+            if !canonical && datetime_is_relaxed_iso(ms) {
+                out.push_str("{\"$$date\":\"")
+                push_datetime_rfc3339_checked(mut out, ms)
+                out.push_str("\"}")
+            } else {
+                out.push_str("{\"$$date\":{\"$$numberLong\":\"")
+                out.push_i64(ms)
+                out.push_str("\"}}")
+            }
+        },
+        .Null => out.push_str("null"),
+        .RegularExpression(re) => {
+            out.push_str("{\"$$regularExpression\":{\"pattern\":")
+            std.json.push_str(mut out, re.pattern)
+            out.push_str(",\"options\":")
+            std.json.push_str(mut out, sort_regex_options(re.options))
+            out.push_str("}}")
+        },
+        .DbPointer(dbp) => {
+            out.push_str("{\"$$dbPointer\":{\"$$ref\":")
+            std.json.push_str(mut out, dbp.ns)
+            out.push_str(",\"$$id\":{\"$$oid\":\"")
+            out.push_str(dbp.id.to_hex())
+            out.push_str("\"}}}")
+        },
+        .JavaScriptCode(code) => {
+            out.push_str("{\"$$code\":")
+            std.json.push_str(mut out, code)
+            out.push_byte('}')
+        },
+        .Symbol(sym) => {
+            out.push_str("{\"$$symbol\":")
+            std.json.push_str(mut out, sym)
+            out.push_byte('}')
+        },
+        .JavaScriptCodeWithScope(code, scope) => {
+            out.push_str("{\"$$code\":")
+            std.json.push_str(mut out, code)
+            out.push_str(",\"$$scope\":")
+            push_doc_extjson(mut out, scope, canonical)
+            out.push_byte('}')
+        },
+        .Int32(i) => {
+            if canonical {
+                out.push_str("{\"$$numberInt\":\"")
+                out.push_i64(i.to_i64())
+                out.push_str("\"}")
+            } else {
+                out.push_i64(i.to_i64())
+            }
+        },
+        .Timestamp(ts) => {
+            out.push_str("{\"$$timestamp\":{\"t\":")
+            out.push_u64(ts.time.to_u64())
+            out.push_str(",\"i\":")
+            out.push_u64(ts.increment.to_u64())
+            out.push_str("}}")
+        },
+        .Int64(i) => {
+            if canonical {
+                out.push_str("{\"$$numberLong\":\"")
+                out.push_i64(i)
+                out.push_str("\"}")
+            } else {
+                out.push_i64(i)
+            }
+        },
+        .Decimal128(dec) => {
+            out.push_str("{\"$$numberDecimal\":\"")
+            out.push_str(dec.to_string())
+            out.push_str("\"}")
+        },
+        .MinKey => out.push_str("{\"$$minKey\":1}"),
+        .MaxKey => out.push_str("{\"$$maxKey\":1}"),
+    }
+}
+
+/// Serialize a `Bson` value to compact Canonical Extended JSON v2.
+pub fn to_canonical_extjson(v: Bson) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    push_bson_extjson(mut out, v, true)
+    out.to_str() ?? ""
+}
+
+/// Serialize a `Bson` value to compact Relaxed Extended JSON v2.
+pub fn to_relaxed_extjson(v: Bson) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    push_bson_extjson(mut out, v, false)
+    out.to_str() ?? ""
+}
+
+/// Serialize a `Document` to compact Canonical Extended JSON v2.
+pub fn doc_to_canonical_extjson(doc: Document) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    push_doc_extjson(mut out, doc, true)
+    out.to_str() ?? ""
+}
+
+/// Serialize a `Document` to compact Relaxed Extended JSON v2.
+pub fn doc_to_relaxed_extjson(doc: Document) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    push_doc_extjson(mut out, doc, false)
+    out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Extended JSON v2 Parsing (Canonical & Relaxed)
+// ---------------------------------------------------------------------------
+
+/// True iff `k` is one of the 17 MongoDB Extended JSON v2 wrapper keys.
+priv fn is_extjson_wrapper_key(k: str) -> bool {
+    k == "$$oid"
+        || k == "$$symbol"
+        || k == "$$numberInt"
+        || k == "$$numberLong"
+        || k == "$$numberDouble"
+        || k == "$$numberDecimal"
+        || k == "$$binary"
+        || k == "$$code"
+        || k == "$$scope"
+        || k == "$$timestamp"
+        || k == "$$regularExpression"
+        || k == "$$dbPointer"
+        || k == "$$date"
+        || k == "$$minKey"
+        || k == "$$maxKey"
+        || k == "$$undefined"
+        || k == "$$uuid"
+}
+
+/// Reject strings containing an embedded NUL byte (for BSON CStrings like keys and regex fields).
+priv fn ensure_no_nul(s: str) fails { BsonError } {
+    let b: [u8] = s
+    let p: u64 = std.bytes.find_byte(b, 0u64, b.len(), 0u8)
+    if p < b.len() {
+        fail BsonError.EmbeddedNull { at: p }
+    }
+}
+
+/// Extract a `str` from a `std.json.Value` or fail `InvalidExtJson`.
+priv fn expect_json_str(v: std.json.Value, ctx: str) -> str fails { BsonError } {
+    match v {
+        .Str { value } => value.clone(),
+        _ => fail BsonError.InvalidExtJson { message: "${ctx} must be a string" },
+    }
+}
+
+/// Extract an exact integer `u32` from a JSON `Number` (rejects floats, negative numbers, strings).
+priv fn expect_json_u32(v: std.json.Value, ctx: str) -> u32 fails { BsonError } {
+    match v {
+        .Number { value } => {
+            let parsed: u32 = try {
+                std.num.parse_u32(value.text)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => fail BsonError.InvalidExtJson { message: "${ctx} must be an integer in 0..=u32.MAX" },
+            }
+            parsed
+        },
+        _ => fail BsonError.InvalidExtJson { message: "${ctx} must be a JSON integer" },
+    }
+}
+
+/// Parse a 1- or 2-character ASCII hexadecimal binary subtype (`"0"`, `"00"`, `"80"`, `"ff"`).
+priv fn parse_extjson_binary_subtype(s: str) -> u8 fails { BsonError } {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    if n == 1u64 {
+        let lo: u8 = std.enc.HEX_VALUES[raw[0].to_u64()]
+        if lo >= 16u8 { fail BsonError.InvalidHex { at: 0u64 } }
+        return lo
+    }
+    if n == 2u64 {
+        let hi: u8 = std.enc.HEX_VALUES[raw[0].to_u64()]
+        if hi >= 16u8 { fail BsonError.InvalidHex { at: 0u64 } }
+        let lo: u8 = std.enc.HEX_VALUES[raw[1].to_u64()]
+        if lo >= 16u8 { fail BsonError.InvalidHex { at: 1u64 } }
+        return (hi << 4u8) | lo
+    }
+    fail BsonError.InvalidExtJson { message: "$$binary.subType must be 1 or 2 hex characters" }
+}
+
+/// Parse a `$numberDouble` string (`"Infinity"`, `"-Infinity"`, `"NaN"`, `"-NaN"`, or float literal).
+priv fn parse_extjson_double(s: str) -> f64 fails { BsonError } {
+    if s == "Infinity" { return std.f64.INFINITY }
+    if s == "-Infinity" { return std.f64.NEG_INFINITY }
+    if s == "NaN" { return std.f64.NAN }
+    if s == "-NaN" { return std.f64.from_bits(0xFFF8_0000_0000_0000u64) }
+    try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => fail BsonError.InvalidExtJson { message: "invalid $$numberDouble value: ${s}" },
+    }
+}
+
+/// Parse a JSON number token (Relaxed Extended JSON) into `Int32`, `Int64`, or `Double`.
+priv fn parse_relaxed_json_number(text: str) -> Bson fails { BsonError } {
+    let raw: [u8] = text
+    let is_float_syntax: bool = text == "-0"
+    if !is_float_syntax {
+        for i in 0u64..raw.len() {
+            let b: u8 = raw[i]
+            if b == '.' || b == 'e' || b == 'E' {
+                is_float_syntax = true
+                break
+            }
+        }
+    }
+    if !is_float_syntax {
+        let i64_opt: Option<i64> = try {
+            .Some(std.num.parse_i64(text)?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None,
+        }
+        if i64_opt is .Some(n) {
+            if n >= std.i32.MIN.to_i64() && n <= std.i32.MAX.to_i64() {
+                return .Int32(n.to_i32())
+            }
+            return .Int64(n)
+        }
+    }
+    let f: f64 = try {
+        std.num.parse_f64(text)?
+    } catch {
+        std.Malformed { .. } => fail BsonError.InvalidExtJson { message: "invalid JSON number: ${text}" },
+    }
+    .Double(f)
+}
+
+/// Convert a JSON object with `keys` and `values` into a `Bson` value (either a special Extended JSON v2
+/// wrapper object or a regular `Bson.Document`).
+priv fn convert_json_object(keys: buf<str>, values: buf<std.json.Value>, depth: u64, max_depth: u64) -> Bson fails { BsonError } {
+    if depth > max_depth {
+        fail BsonError.MaxDepthExceeded { max_depth }
+    }
+    let n: u64 = keys.len()
+    // Check if any key is an Extended JSON v2 wrapper key.
+    let has_wrapper: bool = for i in 0u64..n {
+        if is_extjson_wrapper_key(keys.get(i)) {
+            break true
+        }
+    } else {
+        false
+    }
+
+    if !has_wrapper {
+        let doc: Document = Document.with_capacity(n)
+        for i in 0u64..n {
+            let k: str = keys.get(i).clone()
+            ensure_no_nul(k)?
+            let v: Bson = convert_json_value(values.get(i), depth + 1u64, max_depth)?
+            doc.insert(move k, move v)
+        }
+        return .Document(move doc)
+    }
+
+    // Special 2-key wrapper: {"$code": "...", "$scope": {...}} (in either order)
+    if n == 2u64 {
+        let k0: view str = keys.get(0u64)
+        let k1: view str = keys.get(1u64)
+        if k0 == "$$code" && k1 == "$$scope" {
+            let code: str = expect_json_str(values.get(0u64), "$$code")?
+            let scope_val: Bson = convert_json_value(values.get(1u64), depth + 1u64, max_depth)?
+            if scope_val is .Document(scope) {
+                return .JavaScriptCodeWithScope(code, move scope)
+            }
+            fail BsonError.InvalidExtJson { message: "$$scope must be a JSON object" }
+        }
+        if k0 == "$$scope" && k1 == "$$code" {
+            let code: str = expect_json_str(values.get(1u64), "$$code")?
+            let scope_val: Bson = convert_json_value(values.get(0u64), depth + 1u64, max_depth)?
+            if scope_val is .Document(scope) {
+                return .JavaScriptCodeWithScope(code, move scope)
+            }
+            fail BsonError.InvalidExtJson { message: "$$scope must be a JSON object" }
+        }
+        fail BsonError.InvalidExtJson { message: "unexpected extra field alongside Extended JSON wrapper key" }
+    }
+
+    if n != 1u64 {
+        fail BsonError.InvalidExtJson { message: "Extended JSON wrapper object cannot contain unrelated fields" }
+    }
+
+    let key: view str = keys.get(0u64)
+    let val: view std.json.Value = values.get(0u64)
+
+    if key == "$$oid" {
+        let s: str = expect_json_str(val, "$$oid")?
+        return .ObjectId(ObjectId.parse_str(s)?)
+    }
+    if key == "$$symbol" {
+        return .Symbol(expect_json_str(val, "$$symbol")?)
+    }
+    if key == "$$numberInt" {
+        let s: str = expect_json_str(val, "$$numberInt")?
+        let i: i32 = try {
+            std.num.parse_i32(s)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail BsonError.InvalidExtJson { message: "invalid $$numberInt: ${s}" },
+        }
+        return .Int32(i)
+    }
+    if key == "$$numberLong" {
+        let s: str = expect_json_str(val, "$$numberLong")?
+        let i: i64 = try {
+            std.num.parse_i64(s)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail BsonError.InvalidExtJson { message: "invalid $$numberLong: ${s}" },
+        }
+        return .Int64(i)
+    }
+    if key == "$$numberDouble" {
+        let s: str = expect_json_str(val, "$$numberDouble")?
+        return .Double(parse_extjson_double(s)?)
+    }
+    if key == "$$numberDecimal" {
+        let s: str = expect_json_str(val, "$$numberDecimal")?
+        return .Decimal128(Decimal128.parse_str(s)?)
+    }
+    if key == "$$code" {
+        return .JavaScriptCode(expect_json_str(val, "$$code")?)
+    }
+    if key == "$$scope" {
+        fail BsonError.InvalidExtJson { message: "$$scope requires $$code" }
+    }
+    if key == "$$undefined" {
+        match val {
+            .Bool { value } if value => return .Undefined,
+            _ => fail BsonError.InvalidExtJson { message: "$$undefined must be true" },
+        }
+    }
+    if key == "$$minKey" {
+        match val {
+            .Number { value } if value.text == "1" => return .MinKey,
+            _ => fail BsonError.InvalidExtJson { message: "$$minKey must be 1" },
+        }
+    }
+    if key == "$$maxKey" {
+        match val {
+            .Number { value } if value.text == "1" => return .MaxKey,
+            _ => fail BsonError.InvalidExtJson { message: "$$maxKey must be 1" },
+        }
+    }
+    if key == "$$uuid" {
+        let s: str = expect_json_str(val, "$$uuid")?
+        return .Binary(Binary.from_uuid_str(s)?)
+    }
+    if key == "$$binary" {
+        match val {
+            .Object { keys: bk, values: bv } => {
+                if bk.len() != 2u64 {
+                    fail BsonError.InvalidExtJson { message: "$$binary must contain exactly base64 and subType" }
+                }
+                let b64_idx: u64 = 2u64
+                let sub_idx: u64 = 2u64
+                for i in 0u64..2u64 {
+                    if bk.get(i) == "base64" { b64_idx = i }
+                    else if bk.get(i) == "subType" { sub_idx = i }
+                }
+                if b64_idx == 2u64 || sub_idx == 2u64 {
+                    fail BsonError.InvalidExtJson { message: "$$binary must contain base64 and subType" }
+                }
+                let b64_str: str = expect_json_str(bv.get(b64_idx), "$$binary.base64")?
+                let sub_str: str = expect_json_str(bv.get(sub_idx), "$$binary.subType")?
+                let sub_u8: u8 = parse_extjson_binary_subtype(sub_str)?
+                return .Binary(Binary.from_base64(b64_str, BinarySubtype.from_u8(sub_u8))?)
+            },
+            _ => fail BsonError.InvalidExtJson { message: "$$binary must be an object" },
+        }
+    }
+    if key == "$$regularExpression" {
+        match val {
+            .Object { keys: rk, values: rv } => {
+                if rk.len() != 2u64 {
+                    fail BsonError.InvalidExtJson { message: "$$regularExpression must contain exactly pattern and options" }
+                }
+                let p_idx: u64 = 2u64
+                let o_idx: u64 = 2u64
+                for i in 0u64..2u64 {
+                    if rk.get(i) == "pattern" { p_idx = i }
+                    else if rk.get(i) == "options" { o_idx = i }
+                }
+                if p_idx == 2u64 || o_idx == 2u64 {
+                    fail BsonError.InvalidExtJson { message: "$$regularExpression must contain pattern and options" }
+                }
+                let pat: str = expect_json_str(rv.get(p_idx), "$$regularExpression.pattern")?
+                let opts: str = expect_json_str(rv.get(o_idx), "$$regularExpression.options")?
+                return .RegularExpression(Regex.new(pat, opts)?)
+            },
+            _ => fail BsonError.InvalidExtJson { message: "$$regularExpression must be an object" },
+        }
+    }
+    if key == "$$timestamp" {
+        match val {
+            .Object { keys: tk, values: tv } => {
+                if tk.len() != 2u64 {
+                    fail BsonError.InvalidExtJson { message: "$$timestamp must contain exactly t and i" }
+                }
+                let t_idx: u64 = 2u64
+                let i_idx: u64 = 2u64
+                for i in 0u64..2u64 {
+                    if tk.get(i) == "t" { t_idx = i }
+                    else if tk.get(i) == "i" { i_idx = i }
+                }
+                if t_idx == 2u64 || i_idx == 2u64 {
+                    fail BsonError.InvalidExtJson { message: "$$timestamp must contain t and i" }
+                }
+                let t_val: u32 = expect_json_u32(tv.get(t_idx), "$$timestamp.t")?
+                let i_val: u32 = expect_json_u32(tv.get(i_idx), "$$timestamp.i")?
+                return .Timestamp(Timestamp { time: t_val, increment: i_val })
+            },
+            _ => fail BsonError.InvalidExtJson { message: "$$timestamp must be an object" },
+        }
+    }
+    if key == "$$date" {
+        match val {
+            .Str { value } => {
+                return .DateTime(parse_datetime_rfc3339(value)?)
+            },
+            .Object { keys: dk, values: dv } => {
+                if dk.len() != 1u64 || dk.get(0u64) != "$$numberLong" {
+                    fail BsonError.InvalidExtJson { message: "$$date object must contain only $$numberLong" }
+                }
+                let s: str = expect_json_str(dv.get(0u64), "$$date.$$numberLong")?
+                let ms: i64 = try {
+                    std.num.parse_i64(s)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail BsonError.InvalidExtJson { message: "invalid $$date.$$numberLong: ${s}" },
+                }
+                return .DateTime(ms)
+            },
+            _ => fail BsonError.InvalidExtJson { message: "$$date must be an ISO-8601 string or {$$numberLong: ...}" },
+        }
+    }
+    if key == "$$dbPointer" {
+        match val {
+            .Object { keys: pk, values: pv } => {
+                if pk.len() != 2u64 {
+                    fail BsonError.InvalidExtJson { message: "$$dbPointer must contain exactly $$ref and $$id" }
+                }
+                let ref_idx: u64 = 2u64
+                let id_idx: u64 = 2u64
+                for i in 0u64..2u64 {
+                    if pk.get(i) == "$$ref" { ref_idx = i }
+                    else if pk.get(i) == "$$id" { id_idx = i }
+                }
+                if ref_idx == 2u64 || id_idx == 2u64 {
+                    fail BsonError.InvalidExtJson { message: "$$dbPointer must contain $$ref and $$id" }
+                }
+                let ns: str = expect_json_str(pv.get(ref_idx), "$$dbPointer.$$ref")?
+                match pv.get(id_idx) {
+                    .Object { keys: ok, values: ov } => {
+                        if ok.len() != 1u64 || ok.get(0u64) != "$$oid" {
+                            fail BsonError.InvalidExtJson { message: "$$dbPointer.$$id must be {$$oid: ...}" }
+                        }
+                        let oid_s: str = expect_json_str(ov.get(0u64), "$$dbPointer.$$id.$$oid")?
+                        let oid: ObjectId = ObjectId.parse_str(oid_s)?
+                        return .DbPointer(DbPointer { ns, id: oid })
+                    },
+                    _ => fail BsonError.InvalidExtJson { message: "$$dbPointer.$$id must be {$$oid: ...}" },
+                }
+            },
+            _ => fail BsonError.InvalidExtJson { message: "$$dbPointer must be an object" },
+        }
+    }
+
+    fail BsonError.InvalidExtJson { message: "unrecognized Extended JSON wrapper: ${key}" }
+}
+
+/// Recursively convert a parsed `std.json.Value` into a `Bson` value.
+priv fn convert_json_value(v: std.json.Value, depth: u64, max_depth: u64) -> Bson fails { BsonError } {
+    if depth > max_depth {
+        fail BsonError.MaxDepthExceeded { max_depth }
+    }
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Boolean(value),
+        .Number { value } => parse_relaxed_json_number(value.text)?,
+        .Str { value } => .String(value.clone()),
+        .List { items } => {
+            let n: u64 = items.len()
+            let out: Vec<Bson> = Vec.with_capacity<Bson>(n)
+            for i in 0u64..n {
+                out.push(convert_json_value(items.get(i), depth + 1u64, max_depth)?)
+            }
+            .Array(move out)
+        },
+        .Object { keys, values } => convert_json_object(keys, values, depth, max_depth)?,
+    }
+}
+
+/// Parse an Extended JSON v2 string (Canonical or Relaxed) into any `Bson` value.
+pub fn from_extjson(json: str) -> Bson fails { BsonError } {
+    from_extjson_with_depth(json, DEFAULT_MAX_DEPTH)?
+}
+
+/// Parse an Extended JSON v2 string with a configurable nesting depth cap.
+pub fn from_extjson_with_depth(json: str, max_depth: u64) -> Bson fails { BsonError } {
+    let jv: std.json.Value = try {
+        std.json.decode_value_bytes(json, max_depth)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail BsonError.JsonSyntax { at, expected },
+    }
+    convert_json_value(jv, 0u64, max_depth)?
+}
+
+/// Parse a top-level Extended JSON v2 object string into a `Document`.
+pub fn document_from_extjson(json: str) -> Document fails { BsonError } {
+    let jv: std.json.Value = try {
+        std.json.decode_value_bytes(json, DEFAULT_MAX_DEPTH)?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail BsonError.JsonSyntax { at, expected },
+    }
+    match jv {
+        .Object { keys, values } => {
+            let b: Bson = convert_json_object(keys, values, 0u64, DEFAULT_MAX_DEPTH)?
+            match b {
+                .Document(d) => move d,
+                _ => fail BsonError.InvalidExtJson { message: "top-level Extended JSON value must be a document, not a wrapper type" },
+            }
+        },
+        _ => fail BsonError.InvalidExtJson { message: "top-level Extended JSON value must be a JSON object" },
+    }
+}

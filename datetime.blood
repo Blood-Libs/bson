@@ -1,0 +1,289 @@
+/// BSON UTC DateTime (millisecond-precision `i64` since 1970-01-01T00:00:00Z) RFC 3339 / ISO-8601
+/// formatting and parsing, plus BSON internal `Timestamp { time, increment }`.
+namespace bson
+
+/// Minimum millisecond timestamp formatted as ISO-8601 in Relaxed Extended JSON (`1970-01-01T00:00:00Z`).
+pub const RELAXED_DATE_MIN_MS: i64 = 0i64
+
+/// Maximum millisecond timestamp formatted as ISO-8601 in Relaxed Extended JSON (`9999-12-31T23:59:59.999Z`).
+/// Note: `253402300800000` is `10000-01-01T00:00:00Z` (Y10K), which uses canonical `$numberLong`.
+pub const RELAXED_DATE_MAX_MS: i64 = 253402300799999i64
+
+/// Milliseconds in one UTC day (`86_400_000`).
+priv const MS_PER_DAY: i64 = 86400000i64
+
+/// BSON internal Timestamp type (`0x11`): `increment` is stored in the low 4 bytes and `time` in the high 4 bytes.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Timestamp {
+    /// Seconds since the Unix epoch.
+    pub time: u32,
+    /// Incrementing ordinal for operations within the same second.
+    pub increment: u32,
+}
+
+/// Construct a new `Timestamp`.
+@inline
+pub fn Timestamp.new(time: u32, increment: u32) -> Timestamp {
+    Timestamp { time, increment }
+}
+
+/// Decode a `Timestamp` from its 8-byte BSON little-endian wire encoding (`increment` first, then `time`).
+@inline
+pub fn Timestamp.from_le_bytes(bytes: [u8; 8]) -> Timestamp {
+    let inc: u32 = std.bytes.load_u32_le(bytes, 0u64)
+    let t: u32 = std.bytes.load_u32_le(bytes, 4u64)
+    Timestamp { time: t, increment: inc }
+}
+
+/// Encode `ts` into its 8-byte BSON little-endian wire encoding (`increment` first, then `time`).
+@inline
+pub fn Timestamp.to_le_bytes(ts: Timestamp) -> [u8; 8] {
+    [
+        (ts.increment & 0xFFu32).to_u8(),
+        ((ts.increment >> 8u32) & 0xFFu32).to_u8(),
+        ((ts.increment >> 16u32) & 0xFFu32).to_u8(),
+        ((ts.increment >> 24u32) & 0xFFu32).to_u8(),
+        (ts.time & 0xFFu32).to_u8(),
+        ((ts.time >> 8u32) & 0xFFu32).to_u8(),
+        ((ts.time >> 16u32) & 0xFFu32).to_u8(),
+        ((ts.time >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+impl std.Show for Timestamp {
+    fn show(v: Self, mut s: str) {
+        s.push("Timestamp(${v.time}, ${v.increment})")
+    }
+}
+
+/// Wrapper struct for BSON UTC DateTime helpers (`i64` milliseconds since 1970-01-01T00:00:00Z).
+@derive(Copy, Eq, Ord, Hash)
+pub struct DateTime {
+    pub millis: i64,
+}
+
+/// Construct a `DateTime` from milliseconds since the Unix epoch.
+@inline
+pub fn DateTime.from_millis(millis: i64) -> DateTime {
+    DateTime { millis }
+}
+
+/// Return milliseconds since the Unix epoch.
+@inline
+pub fn DateTime.timestamp_millis(dt: DateTime) -> i64 {
+    dt.millis
+}
+
+/// True iff `millis` lies in `[1970-01-01T00:00:00Z, 9999-12-31T23:59:59.999Z]`
+/// and therefore serializes as an ISO-8601 string in Relaxed Extended JSON.
+@inline
+pub fn datetime_is_relaxed_iso(millis: i64) -> bool {
+    millis >= RELAXED_DATE_MIN_MS && millis <= RELAXED_DATE_MAX_MS
+}
+
+/// Append a 2-digit zero-padded decimal number (`00..=99`) to `out`.
+@inline
+priv fn push_2d(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+/// Append a 3-digit zero-padded decimal number (`000..=999`) to `out`.
+@inline
+priv fn push_3d(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 100u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+/// Append a 4-digit zero-padded decimal year (`0000..=9999`) to `out`.
+@inline
+priv fn push_4d(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((48u64 + (v / 1000u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 100u64) % 10u64).to_u8())
+    out.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    out.push_byte((48u64 + v % 10u64).to_u8())
+}
+
+/// Infallible RFC 3339 / ISO-8601 UTC formatter for `millis` already verified in `0000..=9999`
+/// (`-62167219200000 <= millis <= RELAXED_DATE_MAX_MS`).
+pub fn push_datetime_rfc3339_checked(mut out: std.bytes.Bytes, millis: i64)
+    requires millis >= -62167219200000i64 && millis <= RELAXED_DATE_MAX_MS
+{
+    let days: i64 = std.i64.div_floor(millis, MS_PER_DAY)
+    let day_ms: u64 = (millis - days * MS_PER_DAY).to_u64()
+    let date: std.time.Date = std.time.civil_from_days(days)
+    let secs: u64 = day_ms / 1000u64
+    let ms: u64 = day_ms % 1000u64
+    let hour: u64 = secs / 3600u64
+    let rem_s: u64 = secs % 3600u64
+    let minute: u64 = rem_s / 60u64
+    let second: u64 = rem_s % 60u64
+    push_4d(mut out, date.year.to_u64())
+    out.push_byte('-')
+    push_2d(mut out, date.month.to_u64())
+    out.push_byte('-')
+    push_2d(mut out, date.day.to_u64())
+    out.push_byte('T')
+    push_2d(mut out, hour)
+    out.push_byte(':')
+    push_2d(mut out, minute)
+    out.push_byte(':')
+    push_2d(mut out, second)
+    if ms != 0u64 {
+        out.push_byte('.')
+        push_3d(mut out, ms)
+    }
+    out.push_byte('Z')
+}
+
+/// Append an RFC 3339 / ISO-8601 UTC string for `millis` (valid for years `0000..=9999`) to `out`.
+/// Omits fractional seconds when `ms == 0`, otherwise formats exactly 3 millisecond digits (`Z` suffix),
+/// matching MongoDB Extended JSON v2 (`2012-12-24T12:15:30.501Z`, `1970-01-01T00:00:00Z`).
+pub fn push_datetime_rfc3339(mut out: std.bytes.Bytes, millis: i64) fails { BsonError } {
+    if millis < -62167219200000i64 || millis > RELAXED_DATE_MAX_MS {
+        fail BsonError.InvalidDateTime { at: 0u64 }
+    }
+    push_datetime_rfc3339_checked(mut out, millis)
+}
+
+/// Format `millis` (years `0000..=9999`) as an ISO-8601 / RFC 3339 UTC string.
+pub fn format_datetime_rfc3339(millis: i64) -> str fails { BsonError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    push_datetime_rfc3339(mut out, millis)?
+    out.to_str() ?? ""
+}
+
+/// Format `dt` as an ISO-8601 / RFC 3339 UTC string.
+pub fn DateTime.to_rfc3339(dt: DateTime) -> str fails { BsonError } {
+    format_datetime_rfc3339(dt.millis)?
+}
+
+/// Parse exactly `count` ASCII decimal digits from `bytes[at..at+count]`.
+priv fn parse_fixed_digits(bytes: [u8], at: u64, count: u64) -> u64 fails { BsonError } {
+    if at + count > bytes.len() {
+        fail BsonError.InvalidDateTime { at }
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let b: u8 = bytes[at + i]
+        if b < '0' || b > '9' {
+            fail BsonError.InvalidDateTime { at: at + i }
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    acc
+}
+
+/// Parse an RFC 3339 / ISO-8601 datetime string into milliseconds since 1970-01-01T00:00:00Z.
+/// Supports 4-digit years (`0000..=9999`), `T`/`t` separator, optional fractional seconds
+/// (truncated to millisecond precision), and `Z`/`z` or `[+-]HH:MM` timezone offsets.
+pub fn parse_datetime_rfc3339(s: str) -> i64 fails { BsonError } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    // Minimum length: "YYYY-MM-DDTHH:MM:SSZ" = 20 bytes
+    if n < 20u64 {
+        fail BsonError.InvalidDateTime { at: n }
+    }
+    let year: u64 = parse_fixed_digits(bytes, 0u64, 4u64)?
+    if bytes[4] != '-' { fail BsonError.InvalidDateTime { at: 4u64 } }
+    let month: u64 = parse_fixed_digits(bytes, 5u64, 2u64)?
+    if bytes[7] != '-' { fail BsonError.InvalidDateTime { at: 7u64 } }
+    let day: u64 = parse_fixed_digits(bytes, 8u64, 2u64)?
+    let sep: u8 = bytes[10]
+    if sep != 'T' && sep != 't' { fail BsonError.InvalidDateTime { at: 10u64 } }
+    let hour: u64 = parse_fixed_digits(bytes, 11u64, 2u64)?
+    if bytes[13] != ':' { fail BsonError.InvalidDateTime { at: 13u64 } }
+    let minute: u64 = parse_fixed_digits(bytes, 14u64, 2u64)?
+    if bytes[16] != ':' { fail BsonError.InvalidDateTime { at: 16u64 } }
+    let second: u64 = parse_fixed_digits(bytes, 17u64, 2u64)?
+
+    if month < 1u64 || month > 12u64 { fail BsonError.InvalidDateTime { at: 5u64 } }
+    if day < 1u64 || day > 31u64 { fail BsonError.InvalidDateTime { at: 8u64 } }
+    let m_ref: std.time.Month = std.time.Month(month.to_u8())
+    let d_ref: std.time.Day = std.time.Day(day.to_u8())
+    let date: std.time.Date = try {
+        std.time.date(year.to_i32(), m_ref, d_ref)?
+    } catch {
+        std.Malformed { .. } => fail BsonError.InvalidDateTime { at: 8u64 },
+    }
+    if hour > 23u64 { fail BsonError.InvalidDateTime { at: 11u64 } }
+    if minute > 59u64 { fail BsonError.InvalidDateTime { at: 14u64 } }
+    if second > 59u64 { fail BsonError.InvalidDateTime { at: 17u64 } }
+
+    let pos: u64 = 19u64
+    let ms: u64 = 0u64
+    if pos < n && bytes[pos] == '.' {
+        pos += 1u64
+        let frac_start: u64 = pos
+        let digits: u64 = 0u64
+        while pos < n && bytes[pos] >= '0' && bytes[pos] <= '9' {
+            let d: u64 = (bytes[pos] - '0').to_u64()
+            if digits == 0u64 {
+                ms += d * 100u64
+            } else if digits == 1u64 {
+                ms += d * 10u64
+            } else if digits == 2u64 {
+                ms += d
+            }
+            digits += 1u64
+            pos += 1u64
+        }
+        if digits == 0u64 {
+            fail BsonError.InvalidDateTime { at: frac_start }
+        }
+    }
+
+    if pos >= n {
+        fail BsonError.InvalidDateTime { at: pos }
+    }
+    let tz_offset_secs: i64 = 0i64
+    let tz: u8 = bytes[pos]
+    if tz == 'Z' || tz == 'z' {
+        pos += 1u64
+    } else if tz == '+' || tz == '-' {
+        let neg: bool = tz == '-'
+        pos += 1u64
+        let oh: u64 = parse_fixed_digits(bytes, pos, 2u64)?
+        pos += 2u64
+        if pos >= n || bytes[pos] != ':' {
+            fail BsonError.InvalidDateTime { at: pos }
+        }
+        pos += 1u64
+        let om: u64 = parse_fixed_digits(bytes, pos, 2u64)?
+        pos += 2u64
+        if oh > 23u64 || om > 59u64 {
+            fail BsonError.InvalidDateTime { at: pos }
+        }
+        let secs_off: i64 = (oh * 3600u64 + om * 60u64).to_i64()
+        tz_offset_secs = if neg { -secs_off } else { secs_off }
+    } else {
+        fail BsonError.InvalidDateTime { at: pos }
+    }
+
+    if pos != n {
+        fail BsonError.InvalidDateTime { at: pos }
+    }
+
+    let days: i64 = std.time.days_from_civil(date)
+    let total_secs: i64 = days * 86400i64 + (hour * 3600u64 + minute * 60u64 + second).to_i64() - tz_offset_secs
+    total_secs * 1000i64 + ms.to_i64()
+}
+
+/// Parse an RFC 3339 / ISO-8601 datetime string into a `DateTime`.
+pub fn DateTime.parse_rfc3339(s: str) -> DateTime fails { BsonError } {
+    DateTime { millis: parse_datetime_rfc3339(s)? }
+}
+
+impl std.Show for DateTime {
+    fn show(v: Self, mut s: str) {
+        if v.millis >= -62167219200000i64 && v.millis <= RELAXED_DATE_MAX_MS {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+            push_datetime_rfc3339_checked(mut out, v.millis)
+            let formatted: str = out.to_str() ?? ""
+            s.push("DateTime(\"${formatted}\")")
+        } else {
+            s.push("DateTime(${v.millis})")
+        }
+    }
+}
