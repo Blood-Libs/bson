@@ -28,3 +28,6 @@
 - `oid.blood` (130 LOC, 0 pub fn, 1 pub types)
 - `raw.blood` (877 LOC, 0 pub fn, 8 pub types)
 - `spec.blood` (236 LOC, 0 pub fn, 7 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
